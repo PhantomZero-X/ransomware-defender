@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+            bin: target/release/defender
+            artifact: defender-linux-x86_64
+          - os: windows-latest
+            label: Windows
+            bin: target/release/defender.exe
+            artifact: defender-windows-x86_64
+          - os: macos-latest
+            label: macOS
+            bin: target/release/defender
+            artifact: defender-macos-arm64
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, 1.95+ required by yara-x)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Smoke test the binary
+        shell: bash
+        run: |
+          "./${{ matrix.bin }}" yara check
+          "./${{ matrix.bin }}" hash README.md
+          mkdir -p smoke
+          printf 'hello DEFENDER_CI_MARKER world' > smoke/marked.txt
+          cat > smoke/custom.yar <<'YAR'
+          rule CiMarker
+          {
+              meta:
+                  score = 42
+              strings:
+                  $m = "DEFENDER_CI_MARKER"
+              condition:
+                  $m
+          }
+          YAR
+          "./${{ matrix.bin }}" scan smoke/marked.txt --yara smoke/custom.yar | tee smoke/out.txt
+          grep -q "CiMarker" smoke/out.txt
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 30
