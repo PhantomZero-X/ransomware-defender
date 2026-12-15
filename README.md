@@ -79,6 +79,19 @@ defender watch ~/Documents --seconds 3600 --threshold 25 --window-secs 2
 defender watch ~/Documents --kill-suspects
 defender watch ~/Documents --poll
 
+# Network audit: who is talking to the internet, on what ports, from where?
+# Flags public destinations on C2/backdoor ports, processes running from
+# temp/downloads folders phoning home, all-interfaces listeners on nasty
+# ports, and one process fanning out to 20+ public IPs. Linux reads
+# /proc/net + /proc/*/fd (sudo for full attribution), Windows parses
+# netstat -ano, macOS parses lsof. No reverse DNS: attacker-controlled
+# and a privacy leak.
+defender network
+defender network --all --json net.json
+# Beacon watch: sample for 10 minutes, flag metronome-regular check-ins
+# (the classic C2 heartbeat). Slow beacons need long samples.
+defender network --watch-seconds 600 --interval 5
+
 # Move a suspect file into a vault (renamed so it cannot run), never delete
 defender quarantine ~/Downloads/suspicious.exe --vault ~/quarantine
 
@@ -153,11 +166,9 @@ Only use hashes from sources you trust — a poisoned list flags innocent files.
 
 ## Roadmap (in order of actual value)
 
-1. **Network audit**: map processes to outbound connections, flag unknown
-   destinations and beaconing intervals.
-2. **Tauri GUI** (Rust core + TypeScript UI) with scheduled scans and alerts.
-3. **Signed hash/rule feed updates** so detection data stays fresh.
-4. **Android companion** that checks installed-app permissions, accessibility
+1. **Tauri GUI** (Rust core + TypeScript UI) with scheduled scans and alerts.
+2. **Signed hash/rule feed updates** so detection data stays fresh.
+3. **Android companion** that checks installed-app permissions, accessibility
    services, and device-admin apps (the usual spyware footholds), and points
    Pegasus worries at MVT.
 

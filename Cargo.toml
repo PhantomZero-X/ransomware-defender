@@ -1,6 +1,6 @@
 [package]
 name = "ransomware-defender"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Cross-platform ransomware and spyware defender: file heuristics, YARA rules, persistence audit, process audit, canary files, and mass-change watch."

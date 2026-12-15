@@ -58,4 +58,9 @@ wait $WATCH_PID
 echo "watch exit code: $?"
 
 echo
+echo "=== network audit (whatever this machine is doing right now) ==="
+"$BIN" network
+echo "network exit code: $?"
+
+echo
 echo "demo files left in $DIR for inspection"

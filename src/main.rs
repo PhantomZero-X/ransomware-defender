@@ -269,6 +269,7 @@ USAGE:\n\
   defender canary init <dir>\n\
   defender canary check <dir>\n\
   defender watch <dir> [--seconds <n>] [--threshold <n>] [--window-secs <n>] [--kill-suspects] [--poll]\n\
+  defender network [--all] [--json <report.json>] [--watch-seconds <n>] [--interval <n>]\n\
   defender quarantine <file> [--vault <dir>]\n\
   defender hash <file>\n\
 \n\
@@ -296,7 +297,7 @@ fn opt_values(args: &[String], name: &str) -> Vec<String> {
 fn positional_args(args: &[String]) -> Vec<String> {
     const VALUE_OPTS: &[&str] = &[
         "--yara", "--json", "--hash-list", "--max-file-mb", "--seconds",
-        "--threshold", "--vault", "--window-secs",
+        "--threshold", "--vault", "--window-secs", "--watch-seconds", "--interval",
     ];
     let mut out = Vec::new();
     let mut i = 0;
@@ -325,6 +326,7 @@ fn main() {
         "processes" => cmd_processes(&args[1..]),
         "canary" => cmd_canary(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
+        "network" => cmd_network(&args[1..]),
         "quarantine" => cmd_quarantine(&args[1..]),
         "hash" => cmd_hash(&args[1..]),
         "-h" | "--help" | "help" => usage(),
@@ -1936,6 +1938,620 @@ fn cmd_watch(args: &[String]) -> i32 {
 }
 
 
+// ---------------------------------------------------------------- network
+
+#[derive(Clone, Debug)]
+struct Conn {
+    proto: &'static str, // "tcp" | "udp"
+    local_ip: std::net::IpAddr,
+    local_port: u16,
+    remote_ip: std::net::IpAddr,
+    remote_port: u16,
+    state: String, // ESTABLISHED, LISTEN, SYN_SENT, ... ("" for udp)
+    pid: Option<u32>,
+    process: String, // name or exe path when known
+}
+
+impl Conn {
+    fn is_listen(&self) -> bool {
+        self.state == "LISTEN" || self.state == "LISTENING"
+    }
+    fn is_outbound(&self) -> bool {
+        !self.is_listen() && self.remote_port != 0 && !self.remote_ip.is_unspecified()
+    }
+}
+
+/// Public = routable internet address. Private/loopback/link-local/CGNAT/
+/// multicast/reserved are not "unknown destination on the internet".
+fn is_public_ip(ip: &std::net::IpAddr) -> bool {
+    use std::net::IpAddr::*;
+    match ip {
+        V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0/24
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+                || o[0] >= 240)
+        }
+        V6(v6) => {
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80) // link local fe80::/10
+        }
+    }
+}
+
+/// Ports with a long history in C2 / backdoor / abuse tooling. A hit is a
+/// flag to investigate, not proof — plenty of legit software is weird.
+fn suspicious_port(port: u16) -> Option<&'static str> {
+    Some(match port {
+        23 | 2323 => "telnet (Mirai-class botnets)",
+        135 | 139 | 445 => "SMB/NetBIOS to the internet (worms, ransomware spread)",
+        1080 => "SOCKS proxy",
+        1337 | 31337 => "classic backdoor port",
+        3389 => "RDP to the internet",
+        4444 | 5555 | 6666 | 12345 | 27374 => "common reverse-shell / RAT port",
+        5900 | 5901 => "VNC to the internet",
+        6667 | 6697 => "IRC (old-school botnet C2)",
+        9001 | 9030 | 9050 => "Tor",
+        _ => return None,
+    })
+}
+
+fn risky_process_path(process: &str) -> bool {
+    let p = process.to_lowercase().replace('\\', "/");
+    p.contains("/tmp/")
+        || p.contains("/var/tmp/")
+        || p.contains("/downloads/")
+        || p.contains("/download/")
+        || p.contains("/appdata/local/temp/")
+        || p.contains("/.cache/")
+        || p.ends_with(" (deleted)")
+}
+
+/// Score one connection. Returns (score, reasons). >=50 is HIGH.
+fn score_conn(c: &Conn) -> (u32, Vec<String>) {
+    let mut score = 0u32;
+    let mut reasons = Vec::new();
+    if c.is_outbound() && is_public_ip(&c.remote_ip) {
+        if let Some(why) = suspicious_port(c.remote_port) {
+            score += 50;
+            reasons.push(format!("public destination on port {}: {}", c.remote_port, why));
+        }
+        if risky_process_path(&c.process) {
+            score += 50;
+            reasons.push(format!("process runs from a risky location: {}", c.process));
+        }
+        if c.pid.is_none() {
+            score += 10;
+            reasons.push("owning process unknown (run elevated for full attribution)".to_string());
+        }
+    }
+    if c.is_listen() && c.local_ip.is_unspecified() {
+        if let Some(why) = suspicious_port(c.local_port) {
+            score += 50;
+            reasons.push(format!("listening on all interfaces, port {}: {}", c.local_port, why));
+        }
+        if risky_process_path(&c.process) {
+            score += 50;
+            reasons.push(format!("listener runs from a risky location: {}", c.process));
+        }
+    }
+    (score, reasons)
+}
+
+/// Beacon regularity: malware C2 check-ins are metronomes. Given connection
+/// event times (secs), return Some(mean_interval) if they look periodic.
+fn beacon_interval(events: &[f64]) -> Option<f64> {
+    if events.len() < 4 {
+        return None;
+    }
+    let intervals: Vec<f64> = events.windows(2).map(|w| w[1] - w[0]).collect();
+    let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
+    if !(3.0..=3600.0).contains(&mean) {
+        return None;
+    }
+    let var = intervals.iter().map(|i| (i - mean).powi(2)).sum::<f64>() / intervals.len() as f64;
+    let cv = var.sqrt() / mean; // coefficient of variation
+    if cv < 0.25 {
+        Some(mean)
+    } else {
+        None
+    }
+}
+
+// --- Linux: /proc/net/* + inode -> pid via /proc/*/fd ---------------------
+
+#[cfg(target_os = "linux")]
+fn parse_proc_hex_addr(s: &str) -> Option<(std::net::IpAddr, u16)> {
+    let (ip_hex, port_hex) = s.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    let ip = if ip_hex.len() == 8 {
+        let v = u32::from_str_radix(ip_hex, 16).ok()?;
+        std::net::IpAddr::V4(std::net::Ipv4Addr::from(v.to_le_bytes()))
+    } else if ip_hex.len() == 32 {
+        // Four little-endian 32-bit words.
+        let mut bytes = [0u8; 16];
+        for i in 0..4 {
+            let word = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16).ok()?;
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        std::net::IpAddr::V6(std::net::Ipv6Addr::from(bytes))
+    } else {
+        return None;
+    };
+    Some((ip, port))
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_state_name(hex: &str) -> &'static str {
+    match hex {
+        "01" => "ESTABLISHED",
+        "02" => "SYN_SENT",
+        "03" => "SYN_RECV",
+        "04" => "FIN_WAIT1",
+        "05" => "FIN_WAIT2",
+        "06" => "TIME_WAIT",
+        "07" => "CLOSE",
+        "08" => "CLOSE_WAIT",
+        "09" => "LAST_ACK",
+        "0A" => "LISTEN",
+        "0B" => "CLOSING",
+        _ => "UNKNOWN",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_connections_linux() -> Vec<Conn> {
+    let mut raw: Vec<(Conn, u64)> = Vec::new(); // (conn, socket inode)
+    for (file, proto) in [
+        ("/proc/net/tcp", "tcp"),
+        ("/proc/net/tcp6", "tcp"),
+        ("/proc/net/udp", "udp"),
+        ("/proc/net/udp6", "udp"),
+    ] {
+        let Ok(text) = fs::read_to_string(file) else { continue };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 {
+                continue;
+            }
+            let (Some((local_ip, local_port)), Some((remote_ip, remote_port))) =
+                (parse_proc_hex_addr(f[1]), parse_proc_hex_addr(f[2]))
+            else {
+                continue;
+            };
+            let inode: u64 = f[9].parse().unwrap_or(0);
+            raw.push((
+                Conn {
+                    proto,
+                    local_ip,
+                    local_port,
+                    remote_ip,
+                    remote_port,
+                    state: if proto == "tcp" {
+                        tcp_state_name(f[3]).to_string()
+                    } else {
+                        String::new()
+                    },
+                    pid: None,
+                    process: String::new(),
+                },
+                inode,
+            ));
+        }
+    }
+    // inode -> (pid, exe)
+    let wanted: HashSet<u64> = raw.iter().map(|(_, i)| *i).filter(|i| *i != 0).collect();
+    let mut owners: HashMap<u64, (u32, String)> = HashMap::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(pid) = name.parse::<u32>() else { continue };
+            let Ok(fds) = fs::read_dir(entry.path().join("fd")) else { continue };
+            for fd in fds.flatten() {
+                let Ok(target) = fs::read_link(fd.path()) else { continue };
+                let t = target.display().to_string();
+                if let Some(inode) = t
+                    .strip_prefix("socket:[")
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if wanted.contains(&inode) && !owners.contains_key(&inode) {
+                        let exe = fs::read_link(entry.path().join("exe"))
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| {
+                                fs::read_to_string(entry.path().join("comm"))
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string()
+                            });
+                        owners.insert(inode, (pid, exe));
+                    }
+                }
+            }
+        }
+    }
+    raw.into_iter()
+        .map(|(mut c, inode)| {
+            if let Some((pid, exe)) = owners.get(&inode) {
+                c.pid = Some(*pid);
+                c.process = exe.clone();
+            }
+            c
+        })
+        .collect()
+}
+
+// --- Windows: netstat -ano -------------------------------------------------
+
+#[allow(dead_code)] // used on Windows/macOS + in tests
+fn parse_ip_port(s: &str) -> Option<(std::net::IpAddr, u16)> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let (ip, port) = rest.split_once("]:")?;
+        Some((ip.parse().ok()?, port.parse().ok()?))
+    } else {
+        let (ip, port) = s.rsplit_once(':')?;
+        let ip = if ip == "*" {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        } else {
+            ip.parse().ok()?
+        };
+        let port = if port == "*" { 0 } else { port.parse().ok()? };
+        Some((ip, port))
+    }
+}
+
+#[allow(dead_code)] // used on Windows/macOS + in tests
+fn parse_netstat(text: &str) -> Vec<Conn> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let proto = match f[0] {
+            "TCP" => "tcp",
+            "UDP" => "udp",
+            _ => continue,
+        };
+        let (Some((local_ip, local_port)), Some((remote_ip, remote_port))) =
+            (parse_ip_port(f[1]), parse_ip_port(f[2]))
+        else {
+            continue;
+        };
+        let (state, pid) = if proto == "tcp" && f.len() >= 5 {
+            (f[3].to_string(), f[4].parse().ok())
+        } else {
+            (String::new(), f[3].parse().ok())
+        };
+        out.push(Conn {
+            proto,
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+            state,
+            pid,
+            process: String::new(),
+        });
+    }
+    out
+}
+
+// --- macOS: lsof -nP -iTCP -iUDP -------------------------------------------
+
+#[allow(dead_code)] // used on Windows/macOS + in tests
+fn parse_lsof(text: &str) -> Vec<Conn> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        // COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME [(STATE)]
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 9 {
+            continue;
+        }
+        let proto = match f[7] {
+            "TCP" => "tcp",
+            "UDP" => "udp",
+            _ => continue,
+        };
+        let pid: Option<u32> = f[1].parse().ok();
+        let name = f[8];
+        let state = if f.len() >= 10 {
+            f[9].trim_matches(|c| c == '(' || c == ')').to_string()
+        } else {
+            String::new()
+        };
+        let (local, remote) = match name.split_once("->") {
+            Some((l, r)) => (l, Some(r)),
+            None => (name, None),
+        };
+        let Some((local_ip, local_port)) = parse_ip_port(local) else {
+            continue;
+        };
+        let (remote_ip, remote_port) = match remote.and_then(parse_ip_port) {
+            Some((ip, port)) => (ip, port),
+            None => (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+        };
+        out.push(Conn {
+            proto,
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+            state,
+            pid,
+            process: f[0].to_string(),
+        });
+    }
+    out
+}
+
+fn collect_connections() -> Result<Vec<Conn>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(collect_connections_linux())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("netstat")
+            .args(["-ano"])
+            .output()
+            .map_err(|e| format!("netstat failed: {}", e))?;
+        Ok(parse_netstat(&String::from_utf8_lossy(&out.stdout)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("lsof")
+            .args(["-nP", "-iTCP", "-iUDP"])
+            .output()
+            .map_err(|e| format!("lsof failed: {}", e))?;
+        Ok(parse_lsof(&String::from_utf8_lossy(&out.stdout)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err("network audit not supported on this OS".to_string())
+    }
+}
+
+fn fmt_conn(c: &Conn) -> String {
+    format!(
+        "{} {}:{} -> {}:{} {} pid={} {}",
+        c.proto,
+        c.local_ip,
+        c.local_port,
+        c.remote_ip,
+        c.remote_port,
+        if c.state.is_empty() { "-" } else { &c.state },
+        c.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".to_string()),
+        c.process
+    )
+}
+
+fn cmd_network(args: &[String]) -> i32 {
+    let show_all = args.iter().any(|a| a == "--all");
+    let watch_secs: u64 = opt_value(args, "--watch-seconds")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let interval: u64 = opt_value(args, "--interval")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5)
+        .max(1);
+    let json_path = opt_value(args, "--json");
+
+    let conns = match collect_connections() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+
+    let outbound: Vec<&Conn> = conns.iter().filter(|c| c.is_outbound()).collect();
+    let public: Vec<&&Conn> = outbound
+        .iter()
+        .filter(|c| is_public_ip(&c.remote_ip))
+        .collect();
+    let listeners: Vec<&Conn> = conns.iter().filter(|c| c.is_listen()).collect();
+    let public_listeners: Vec<&&Conn> = listeners
+        .iter()
+        .filter(|c| c.local_ip.is_unspecified())
+        .collect();
+
+    println!(
+        "network audit: {} sockets, {} outbound ({} to public IPs), {} listening ({} on all interfaces)",
+        conns.len(),
+        outbound.len(),
+        public.len(),
+        listeners.len(),
+        public_listeners.len()
+    );
+    if cfg!(target_os = "linux") {
+        println!("note: without root you only see your own processes' sockets attributed; run with sudo for the full picture");
+    }
+
+    let mut worst = 0u32;
+    let mut flagged: Vec<(u32, &Conn, Vec<String>)> = Vec::new();
+    for c in &conns {
+        let (score, reasons) = score_conn(c);
+        if score > 0 {
+            worst = worst.max(score);
+            flagged.push((score, c, reasons));
+        }
+    }
+    // One process fanning out to many public IPs = scanning / P2P / botnet-ish.
+    let mut by_pid: HashMap<u32, HashSet<std::net::IpAddr>> = HashMap::new();
+    let mut pid_process: HashMap<u32, String> = HashMap::new();
+    for c in &public {
+        if let Some(pid) = c.pid {
+            by_pid.entry(pid).or_default().insert(c.remote_ip);
+            pid_process.insert(pid, c.process.clone());
+        }
+    }
+    let mut fanout: Vec<(u32, usize, String)> = by_pid
+        .iter()
+        .filter(|(_, ips)| ips.len() >= 20)
+        .map(|(pid, ips)| (*pid, ips.len(), pid_process.get(pid).cloned().unwrap_or_default()))
+        .collect();
+    fanout.sort_by_key(|f| std::cmp::Reverse(f.1));
+
+    if flagged.is_empty() && fanout.is_empty() {
+        println!("no suspicious connections flagged");
+    }
+    flagged.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for (score, c, reasons) in &flagged {
+        println!("[{} {}] {}", if *score >= 50 { "HIGH" } else { "SUSPICIOUS" }, score, fmt_conn(c));
+        for r in reasons {
+            println!("    {}", r);
+        }
+    }
+    for (pid, count, process) in &fanout {
+        println!(
+            "[SUSPICIOUS] pid={} {} talks to {} distinct public IPs (scanning/P2P/botnet pattern, or a browser)",
+            pid, process, count
+        );
+        worst = worst.max(30);
+    }
+
+    println!("\noutbound to public IPs ({}):", public.len());
+    let mut shown: Vec<&&Conn> = public.clone();
+    shown.sort_by_key(|c| (c.pid.unwrap_or(0), c.remote_port));
+    for c in shown.iter().take(if show_all { usize::MAX } else { 50 }) {
+        println!("  {}", fmt_conn(c));
+    }
+    if !show_all && public.len() > 50 {
+        println!("  ... and {} more (--all to show everything)", public.len() - 50);
+    }
+    if show_all {
+        println!("\nall other sockets:");
+        for c in conns.iter().filter(|c| !(c.is_outbound() && is_public_ip(&c.remote_ip))) {
+            println!("  {}", fmt_conn(c));
+        }
+    } else if !public_listeners.is_empty() {
+        println!("\nlistening on all interfaces:");
+        for c in &public_listeners {
+            println!("  {}", fmt_conn(c));
+        }
+    }
+
+    if let Some(path) = &json_path {
+        let mut items = String::new();
+        for c in &conns {
+            let (score, reasons) = score_conn(c);
+            if !items.is_empty() {
+                items.push_str(",\n");
+            }
+            items.push_str(&format!(
+                "    {{\"proto\": \"{}\", \"local\": \"{}:{}\", \"remote\": \"{}:{}\", \"state\": \"{}\", \"pid\": {}, \"process\": \"{}\", \"public\": {}, \"score\": {}, \"reasons\": [{}]}}",
+                c.proto,
+                c.local_ip,
+                c.local_port,
+                c.remote_ip,
+                c.remote_port,
+                json_escape(&c.state),
+                c.pid.map(|p| p.to_string()).unwrap_or_else(|| "null".to_string()),
+                json_escape(&c.process),
+                c.is_outbound() && is_public_ip(&c.remote_ip),
+                score,
+                reasons
+                    .iter()
+                    .map(|r| format!("\"{}\"", json_escape(r)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let doc = format!(
+            "{{\n  \"tool\": \"defender network\",\n  \"connections\": [\n{}\n  ]\n}}\n",
+            items
+        );
+        match fs::write(path, doc) {
+            Ok(()) => println!("\nJSON report written to {}", path),
+            Err(e) => eprintln!("cannot write {}: {}", path, e),
+        }
+    }
+
+    // Beacon watch: sample repeatedly, look for metronome check-ins.
+    if watch_secs > 0 {
+        println!(
+            "\nbeacon watch: sampling every {}s for {}s ({} destinations)...",
+            interval,
+            watch_secs,
+            if show_all { "all" } else { "public" }
+        );
+        type Key = (String, String, u16); // (process/pid, remote ip, remote port)
+        let mut events: HashMap<Key, Vec<f64>> = HashMap::new();
+        let mut present: HashSet<Key> = HashSet::new();
+        let start = std::time::Instant::now();
+        loop {
+            let elapsed = start.elapsed().as_secs_f64();
+            if elapsed >= watch_secs as f64 {
+                break;
+            }
+            if let Ok(sample) = collect_connections() {
+                let mut now_present: HashSet<Key> = HashSet::new();
+                for c in sample.iter().filter(|c| c.is_outbound()) {
+                    if !show_all && !is_public_ip(&c.remote_ip) {
+                        continue;
+                    }
+                    if c.proto == "tcp" && c.state != "ESTABLISHED" && c.state != "SYN_SENT" {
+                        continue;
+                    }
+                    let who = match c.pid {
+                        Some(pid) => format!("pid={} {}", pid, c.process),
+                        None => "unknown process".to_string(),
+                    };
+                    now_present.insert((who, c.remote_ip.to_string(), c.remote_port));
+                }
+                for key in &now_present {
+                    if !present.contains(key) {
+                        events.entry(key.clone()).or_default().push(elapsed);
+                    }
+                }
+                present = now_present;
+            }
+            std::thread::sleep(Duration::from_secs(interval));
+        }
+        let mut beacons = 0;
+        for ((who, ip, port), times) in &events {
+            if let Some(mean) = beacon_interval(times) {
+                beacons += 1;
+                worst = worst.max(60);
+                println!(
+                    "[HIGH beacon] {} -> {}:{} connected {} times, every ~{:.0}s like a metronome (C2 check-in pattern)",
+                    who,
+                    ip,
+                    port,
+                    times.len(),
+                    mean
+                );
+            }
+        }
+        if beacons == 0 {
+            println!(
+                "no beaconing detected ({} distinct destinations tracked; short samples miss slow beacons — try --watch-seconds 1800)",
+                events.len()
+            );
+        }
+    }
+
+    if worst >= 50 {
+        2
+    } else {
+        0
+    }
+}
+
+
 // ---------------------------------------------------------------- quarantine
 
 fn cmd_quarantine(args: &[String]) -> i32 {
@@ -2150,6 +2766,62 @@ mod tests {
         );
         drop(f);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_ip_classification() {
+        let pub_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+        assert!(is_public_ip(&pub_ip));
+        for s in ["192.168.1.1", "10.0.0.5", "172.16.0.1", "127.0.0.1",
+                  "169.254.1.1", "100.64.0.1", "224.0.0.1", "0.0.0.0",
+                  "::1", "fe80::1", "fd00::1"] {
+            assert!(!is_public_ip(&s.parse().unwrap()), "{}", s);
+        }
+        assert!(is_public_ip(&"2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn beacon_detection() {
+        assert!(beacon_interval(&[0.0, 60.0, 121.0, 179.0, 240.0]).is_some());
+        assert!(beacon_interval(&[0.0, 5.0, 90.0, 95.0, 400.0]).is_none());
+        assert!(beacon_interval(&[0.0, 60.0, 120.0]).is_none()); // too few
+        assert!(beacon_interval(&[0.0, 0.5, 1.0, 1.5]).is_none()); // too fast
+    }
+
+    #[test]
+    fn netstat_parsing() {
+        let text = "Active Connections\n\n  Proto  Local Address          Foreign Address        State           PID\n  TCP    192.168.1.5:54321      93.184.216.34:4444     ESTABLISHED     4242\n  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       1234\n  UDP    0.0.0.0:53             *:*                                    999\n  TCP    [::1]:9000             [2606:4700:4700::1111]:443  ESTABLISHED     4242\n";
+        let conns = parse_netstat(text);
+        assert_eq!(conns.len(), 4);
+        assert_eq!(conns[0].remote_port, 4444);
+        assert_eq!(conns[0].pid, Some(4242));
+        assert!(conns[1].is_listen());
+        assert_eq!(conns[2].proto, "udp");
+        assert!(is_public_ip(&conns[3].remote_ip));
+        let (score, _) = score_conn(&conns[0]);
+        assert!(score >= 50, "4444 to public IP must be HIGH, got {}", score);
+    }
+
+    #[test]
+    fn lsof_parsing() {
+        let text = "COMMAND  PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME\nSafari   555 nabila  30u  IPv4 0x1234      0t0  TCP 192.168.1.5:54321->93.184.216.34:443 (ESTABLISHED)\nnode     777 nabila  20u  IPv4 0x5678      0t0  TCP *:4444 (LISTEN)\n";
+        let conns = parse_lsof(text);
+        assert_eq!(conns.len(), 2);
+        assert_eq!(conns[0].process, "Safari");
+        assert_eq!(conns[0].remote_port, 443);
+        assert!(conns[1].is_listen());
+        let (score, _) = score_conn(&conns[1]);
+        assert!(score >= 50, "4444 listener on all interfaces, got {}", score);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_hex_addr_parsing() {
+        let (ip, port) = parse_proc_hex_addr("0101A8C0:01BB").unwrap();
+        assert_eq!(ip.to_string(), "192.168.1.1");
+        assert_eq!(port, 443);
+        let (ip6, _) = parse_proc_hex_addr("00000000000000000000000001000000:0050").unwrap();
+        assert_eq!(ip6.to_string(), "::1");
     }
 
     #[test]
