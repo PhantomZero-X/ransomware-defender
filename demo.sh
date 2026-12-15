@@ -29,4 +29,23 @@ echo "=== quarantine the fake exe ==="
 ls -la "$DIR/vault"
 
 echo
+echo "=== YARA: built-in rules + a custom rule ==="
+"$BIN" yara check
+cat > "$DIR/custom.yar" <<'YAR'
+rule DemoMarker
+{
+    meta:
+        description = "demo marker rule"
+        score = 42
+    strings:
+        $m = "DEFENDER_DEMO_MARKER"
+    condition:
+        $m
+}
+YAR
+printf 'hello DEFENDER_DEMO_MARKER world' > "$DIR/marked.txt"
+"$BIN" scan "$DIR/marked.txt" --yara "$DIR/custom.yar"
+echo "yara scan exit code: $? (0 = below HIGH, the +42 still shows)"
+
+echo
 echo "demo files left in $DIR for inspection"

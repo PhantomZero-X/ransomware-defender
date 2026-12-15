@@ -1,6 +1,7 @@
 //! defender — cross-platform ransomware / spyware defender MVP.
 //!
-//! Std-only Rust: no external crates, one binary for Linux, Windows, macOS.
+//! One binary for Linux, Windows, macOS. The only dependency is yara-x
+//! (VirusTotal's pure-Rust YARA engine) — everything else is std.
 //! It is a detection layer, NOT a full antivirus. It never deletes anything
 //! on its own; quarantine only happens when you explicitly run that command.
 
@@ -225,6 +226,7 @@ struct Finding {
     sha256: String,
     entropy: f64,
     reasons: Vec<String>,
+    yara_matches: Vec<String>,
 }
 
 impl Finding {
@@ -234,14 +236,20 @@ impl Finding {
             .iter()
             .map(|r| format!("\"{}\"", json_escape(r)))
             .collect();
+        let yara: Vec<String> = self
+            .yara_matches
+            .iter()
+            .map(|r| format!("\"{}\"", json_escape(r)))
+            .collect();
         format!(
-            "{{\"path\":\"{}\",\"score\":{},\"verdict\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"entropy\":{:.3},\"reasons\":[{}]}}",
+            "{{\"path\":\"{}\",\"score\":{},\"verdict\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"entropy\":{:.3},\"yara_matches\":[{}],\"reasons\":[{}]}}",
             json_escape(&self.path),
             self.score,
             verdict(self.score),
             self.size,
             self.sha256,
             self.entropy,
+            yara.join(","),
             reasons.join(",")
         )
     }
@@ -252,7 +260,9 @@ fn usage() -> ! {
         "defender {} — ransomware / spyware defender MVP (detection layer, not a full AV)\n\
 \n\
 USAGE:\n\
-  defender scan <path> [--json <report.json>] [--hash-list <file>] [--max-file-mb <n>] [--include-dev-dirs] [--all]\n\
+  defender scan <path> [--yara <rules-file-or-dir>]... [--no-builtin-yara] [--yara-allow-errors]\n\
+                       [--json <report.json>] [--hash-list <file>] [--max-file-mb <n>] [--include-dev-dirs] [--all]\n\
+  defender yara check [rules-file-or-dir]... [--no-builtin-yara] [--yara-allow-errors]\n\
   defender persistence [--json <report.json>]\n\
   defender processes [--json <report.json>]\n\
   defender canary init <dir>\n\
@@ -274,6 +284,34 @@ fn opt_value(args: &[String], name: &str) -> Option<String> {
         .map(|w| w[1].clone())
 }
 
+fn opt_values(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .collect()
+}
+
+/// Positional arguments, skipping values of options that take a value.
+fn positional_args(args: &[String]) -> Vec<String> {
+    const VALUE_OPTS: &[&str] = &[
+        "--yara", "--json", "--hash-list", "--max-file-mb", "--seconds",
+        "--threshold", "--vault",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if VALUE_OPTS.contains(&args[i].as_str()) {
+            i += 2;
+        } else if args[i].starts_with("--") {
+            i += 1;
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -281,6 +319,7 @@ fn main() {
     }
     let code = match args[0].as_str() {
         "scan" => cmd_scan(&args[1..]),
+        "yara" => cmd_yara(&args[1..]),
         "persistence" => cmd_persistence(&args[1..]),
         "processes" => cmd_processes(&args[1..]),
         "canary" => cmd_canary(&args[1..]),
@@ -396,11 +435,251 @@ fn in_risky_location(path_str: &str) -> bool {
     .any(|needle| p.contains(needle))
 }
 
+// ---------------------------------------------------------------- YARA
+
+const BUILTIN_YARA: &str = include_str!("../rules/builtin.yar");
+
+struct YaraEngine {
+    rules: yara_x::Rules,
+    rule_count: usize,
+    source_count: usize,
+}
+
+/// Compile YARA sources: (origin label, source text) pairs.
+/// Fails loud on compile errors unless `allow_errors`, in which case the
+/// successfully compiled subset is used and the errors are printed.
+fn compile_yara(
+    sources: &[(String, String)],
+    include_dirs: &[PathBuf],
+    allow_errors: bool,
+) -> Result<YaraEngine, String> {
+    let mut compiler = yara_x::Compiler::new();
+    for dir in include_dirs {
+        compiler.add_include_dir(dir);
+    }
+    let mut errors: Vec<String> = Vec::new();
+    for (origin, text) in sources {
+        let src = yara_x::SourceCode::from(text.as_str()).with_origin(origin.clone());
+        if let Err(e) = compiler.add_source(src) {
+            errors.push(format!("{}: {}", origin, e));
+        }
+    }
+    let warnings = compiler.warnings().len();
+    if warnings > 0 {
+        eprintln!("YARA: {} compile warning(s) in rule set", warnings);
+    }
+    if !errors.is_empty() {
+        if allow_errors {
+            for e in &errors {
+                eprintln!("YARA: SKIPPING broken rule source — {}", e);
+            }
+        } else {
+            return Err(format!(
+                "YARA compile failed ({} source(s)). Fix the rules or rerun with --yara-allow-errors to use the rest.\n{}",
+                errors.len(),
+                errors.join("\n")
+            ));
+        }
+    }
+    let rules = compiler.build();
+    let rule_count = rules.iter().count();
+    Ok(YaraEngine {
+        rules,
+        rule_count,
+        source_count: sources.len(),
+    })
+}
+
+/// Collect .yar/.yara files from files/dirs given on the command line.
+fn collect_yara_sources(
+    paths: &[String],
+    include_builtin: bool,
+) -> Result<(Vec<(String, String)>, Vec<PathBuf>), String> {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    if include_builtin {
+        sources.push(("builtin.yar (embedded)".to_string(), BUILTIN_YARA.to_string()));
+    }
+    for path_arg in paths {
+        let path = PathBuf::from(path_arg);
+        if !path.exists() {
+            return Err(format!("YARA rules path does not exist: {}", path_arg));
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        if path.is_file() {
+            files.push(path.clone());
+            if let Some(parent) = path.parent() {
+                include_dirs.push(parent.to_path_buf());
+            }
+        } else {
+            include_dirs.push(path.clone());
+            let mut stack = vec![path.clone()];
+            while let Some(dir) = stack.pop() {
+                let entries = fs::read_dir(&dir)
+                    .map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    match entry.file_type() {
+                        Ok(t) if t.is_dir() => stack.push(p),
+                        Ok(t) if t.is_file() => {
+                            let ext = p
+                                .extension()
+                                .map(|e| e.to_string_lossy().to_lowercase())
+                                .unwrap_or_default();
+                            if ext == "yar" || ext == "yara" {
+                                files.push(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if files.is_empty() {
+                return Err(format!(
+                    "no .yar/.yara files found under {}",
+                    path.display()
+                ));
+            }
+        }
+        files.sort();
+        // Rule sets often ship an index file that `include`s the rest.
+        // Loading both the index and the included files would compile every
+        // rule twice and die on duplicate declarations, so drop files that
+        // another collected file includes.
+        if !path.is_file() {
+            let mut included: HashSet<PathBuf> = HashSet::new();
+            for f in &files {
+                if let Ok(text) = fs::read_to_string(f) {
+                    for line in text.lines() {
+                        let t = line.trim();
+                        if let Some(rest) = t.strip_prefix("include") {
+                            let rest = rest.trim();
+                            if let Some(q) = rest.strip_prefix('"') {
+                                if let Some(end) = q.find('"') {
+                                    let inc = f
+                                        .parent()
+                                        .map(|d| d.join(&q[..end]))
+                                        .unwrap_or_else(|| PathBuf::from(&q[..end]));
+                                    if let Ok(canon) = fs::canonicalize(&inc) {
+                                        included.insert(canon);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !included.is_empty() {
+                files.retain(|f| {
+                    fs::canonicalize(f)
+                        .map(|c| !included.contains(&c))
+                        .unwrap_or(true)
+                });
+            }
+        }
+        for f in files {
+            let text = fs::read_to_string(&f)
+                .map_err(|e| format!("cannot read YARA rules {}: {}", f.display(), e))?;
+            if let Some(parent) = f.parent() {
+                let parent = parent.to_path_buf();
+                if !include_dirs.contains(&parent) {
+                    include_dirs.push(parent);
+                }
+            }
+            sources.push((f.display().to_string(), text));
+        }
+    }
+    Ok((sources, include_dirs))
+}
+
+fn build_yara_engine(
+    paths: &[String],
+    include_builtin: bool,
+    allow_errors: bool,
+) -> Result<Option<YaraEngine>, String> {
+    if !include_builtin && paths.is_empty() {
+        return Ok(None);
+    }
+    let (sources, include_dirs) = collect_yara_sources(paths, include_builtin)?;
+    Ok(Some(compile_yara(&sources, &include_dirs, allow_errors)?))
+}
+
+fn yara_rule_score(rule: &yara_x::Rule) -> (u32, String) {
+    let mut score: Option<u32> = None;
+    let mut severity: Option<String> = None;
+    let mut description = String::new();
+    for (key, value) in rule.metadata() {
+        match (key, value) {
+            ("score", yara_x::MetaValue::Integer(n)) => {
+                score = Some(n.clamp(0, 100) as u32);
+            }
+            ("severity", yara_x::MetaValue::String(s)) => {
+                severity = Some(s.to_lowercase());
+            }
+            ("description", yara_x::MetaValue::String(s)) => {
+                description = s.to_string();
+            }
+            _ => {}
+        }
+    }
+    let pts = score.unwrap_or_else(|| match severity.as_deref() {
+        Some("critical") => 80,
+        Some("high") => 60,
+        Some("medium") => 40,
+        Some("low") => 20,
+        _ => 50,
+    });
+    (pts, description)
+}
+
+fn cmd_yara(args: &[String]) -> i32 {
+    let Some(action) = args.first() else { usage() };
+    if action != "check" {
+        usage();
+    }
+    let rest = &args[1..];
+    let paths: Vec<String> = rest
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .cloned()
+        .collect();
+    let include_builtin = !rest.iter().any(|a| a == "--no-builtin-yara");
+    let allow_errors = rest.iter().any(|a| a == "--yara-allow-errors");
+    match build_yara_engine(&paths, include_builtin, allow_errors) {
+        Ok(Some(engine)) => {
+            println!(
+                "YARA OK: {} rules compiled from {} source(s){}",
+                engine.rule_count,
+                engine.source_count,
+                if include_builtin { " (including built-in)" } else { "" }
+            );
+            for rule in engine.rules.iter() {
+                let (pts, desc) = yara_rule_score(&rule);
+                if desc.is_empty() {
+                    println!("  {} (+{})", rule.identifier(), pts);
+                } else {
+                    println!("  {} (+{}) — {}", rule.identifier(), pts, desc);
+                }
+            }
+            0
+        }
+        Ok(None) => {
+            eprintln!("nothing to check: no rule paths given and --no-builtin-yara set");
+            1
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            1
+        }
+    }
+}
+
 fn score_file(
     path: &Path,
     size: u64,
     max_bytes: u64,
     bad_hashes: &HashSet<String>,
+    yara: Option<&mut yara_x::Scanner>,
 ) -> Finding {
     let path_str = path.display().to_string();
     let name = path
@@ -452,6 +731,7 @@ fn score_file(
     // --- content heuristics ---
     let mut sha = String::new();
     let mut ent = 0.0f64;
+    let mut yara_matches: Vec<String> = Vec::new();
     if size <= max_bytes {
         if let Ok((hex, counts, head)) = hash_file(path) {
             ent = entropy(&counts);
@@ -475,6 +755,57 @@ fn score_file(
             }
             if is_script && ent > 6.5 && size > 1024 {
                 add(20, "high-entropy script (obfuscated payload?)", &mut score, &mut reasons);
+            }
+        }
+        // YARA scan. Rule files themselves are skipped: they contain the
+        // patterns by design, so matching them proves nothing.
+        if let Some(scanner) = yara {
+            if ext != "yar" && ext != "yara" {
+                match fs::read(path) {
+                    Ok(bytes) => match scanner.scan(&bytes) {
+                        Ok(results) => {
+                            let mut yara_points: u32 = 0;
+                            for rule in results.matching_rules() {
+                                let (pts, desc) = yara_rule_score(&rule);
+                                // Cap total YARA contribution per file.
+                                let applied = pts.min(100u32.saturating_sub(yara_points));
+                                yara_points += applied;
+                                yara_matches.push(rule.identifier().to_string());
+                                let patterns: Vec<&str> = rule
+                                    .patterns()
+                                    .filter(|pat| pat.matches().next().is_some())
+                                    .map(|pat| pat.identifier())
+                                    .collect();
+                                let mut why = format!(
+                                    "YARA rule {} matched",
+                                    rule.identifier()
+                                );
+                                if !desc.is_empty() {
+                                    why.push_str(&format!(": {}", desc));
+                                }
+                                if !patterns.is_empty() {
+                                    why.push_str(&format!(
+                                        " [{}]",
+                                        patterns.join(", ")
+                                    ));
+                                }
+                                if applied < pts {
+                                    why.push_str(" (capped at 100 YARA points/file)");
+                                }
+                                add(applied, &why, &mut score, &mut reasons);
+                            }
+                        }
+                        Err(e) => {
+                            add(
+                                10,
+                                &format!("YARA scan failed/timed out on this file: {}", e),
+                                &mut score,
+                                &mut reasons,
+                            );
+                        }
+                    },
+                    Err(_) => {}
+                }
             }
         }
         // Text scan for scripts and small text files.
@@ -513,11 +844,12 @@ fn score_file(
         sha256: sha,
         entropy: ent,
         reasons,
+        yara_matches,
     }
 }
 
 fn cmd_scan(args: &[String]) -> i32 {
-    let Some(root_arg) = args.iter().find(|a| !a.starts_with("--")).cloned() else {
+    let Some(root_arg) = positional_args(args).into_iter().next() else {
         usage()
     };
     let root = PathBuf::from(&root_arg);
@@ -550,6 +882,34 @@ fn cmd_scan(args: &[String]) -> i32 {
         }
     }
 
+    // YARA engine: built-in rules by default, plus any --yara sources.
+    let yara_paths = opt_values(args, "--yara");
+    let include_builtin_yara = !args.iter().any(|a| a == "--no-builtin-yara");
+    let yara_allow_errors = args.iter().any(|a| a == "--yara-allow-errors");
+    let yara_engine = match build_yara_engine(&yara_paths, include_builtin_yara, yara_allow_errors) {
+        Ok(engine) => engine,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let yara_rule_count = yara_engine.as_ref().map(|e| e.rule_count).unwrap_or(0);
+    if let Some(engine) = &yara_engine {
+        println!(
+            "YARA: {} rules from {} source(s){}",
+            engine.rule_count,
+            engine.source_count,
+            if include_builtin_yara { " (including built-in)" } else { "" }
+        );
+    }
+    let mut yara_scanner = yara_engine.as_ref().map(|engine| {
+        let mut scanner = yara_x::Scanner::new(&engine.rules);
+        scanner.set_timeout(Duration::from_secs(10));
+        scanner.max_matches_per_pattern(20);
+        scanner.fast_scan(true);
+        scanner
+    });
+
     let skip_dirs: HashSet<&str> = if include_dev {
         HashSet::new()
     } else {
@@ -576,7 +936,13 @@ fn cmd_scan(args: &[String]) -> i32 {
         }
         if meta.is_file() {
             scanned += 1;
-            let f = score_file(&dir, meta.len(), max_mb * 1024 * 1024, &bad_hashes);
+            let f = score_file(
+                &dir,
+                meta.len(),
+                max_mb * 1024 * 1024,
+                &bad_hashes,
+                yara_scanner.as_mut(),
+            );
             if f.score > 0 {
                 findings.push(f);
             }
@@ -647,10 +1013,11 @@ fn cmd_scan(args: &[String]) -> i32 {
     if let Some(report) = opt_value(args, "--json") {
         let items: Vec<String> = findings.iter().map(|f| f.to_json()).collect();
         let json = format!(
-            "{{\"tool\":\"defender\",\"version\":\"{}\",\"scanned\":{},\"skipped\":{},\"root\":\"{}\",\"findings\":[{}]}}\n",
+            "{{\"tool\":\"defender\",\"version\":\"{}\",\"scanned\":{},\"skipped\":{},\"yara_rules\":{},\"root\":\"{}\",\"findings\":[{}]}}\n",
             env!("CARGO_PKG_VERSION"),
             scanned,
             skipped,
+            yara_rule_count,
             json_escape(&root.display().to_string()),
             items.join(",")
         );
@@ -698,6 +1065,7 @@ fn audit_entry(location: &str, detail: &str, findings: &mut Vec<Finding>) {
         sha256: String::new(),
         entropy: 0.0,
         reasons,
+        yara_matches: Vec::new(),
     });
 }
 
@@ -908,6 +1276,7 @@ fn cmd_processes(args: &[String]) -> i32 {
                     sha256: String::new(),
                     entropy: 0.0,
                     reasons,
+                    yara_matches: Vec::new(),
                 });
             }
         }
@@ -941,6 +1310,7 @@ fn cmd_processes(args: &[String]) -> i32 {
                     sha256: String::new(),
                     entropy: 0.0,
                     reasons,
+                    yara_matches: Vec::new(),
                 });
             }
         }
@@ -1299,7 +1669,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("invoice.pdf.exe");
         fs::write(&p, b"MZ fake").unwrap();
-        let f = score_file(&p, 7, 64 * 1024 * 1024, &HashSet::new());
+        let f = score_file(&p, 7, 64 * 1024 * 1024, &HashSet::new(), None);
         assert!(f.score >= 50, "score was {}", f.score);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1310,8 +1680,88 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("notes.txt");
         fs::write(&p, b"buy milk, call mom, ship the thing").unwrap();
-        let f = score_file(&p, 35, 64 * 1024 * 1024, &HashSet::new());
+        let f = score_file(&p, 35, 64 * 1024 * 1024, &HashSet::new(), None);
         assert_eq!(f.score, 0, "reasons: {:?}", f.reasons);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_yara_compiles_and_matches() {
+        let engine = build_yara_engine(&[], true, false)
+            .unwrap()
+            .expect("builtin engine");
+        assert!(engine.rule_count >= 8, "rules: {}", engine.rule_count);
+        let mut scanner = yara_x::Scanner::new(&engine.rules);
+
+        let hit = scanner
+            .scan(b"run vssadmin delete shadows /all /quiet now")
+            .unwrap();
+        let names: Vec<&str> = hit.matching_rules().map(|r| r.identifier()).collect();
+        assert!(
+            names.contains(&"Defender_Ransomware_ShadowCopyDeletion"),
+            "matched: {:?}",
+            names
+        );
+
+        let clean = scanner.scan(b"buy milk, call mom, ship the thing").unwrap();
+        assert_eq!(clean.matching_rules().len(), 0);
+    }
+
+    #[test]
+    fn custom_yara_meta_score_applies() {
+        let sources = vec![(
+            "test.yar".to_string(),
+            "rule Marker { meta: score = 42 description = \"test marker\" strings: $m = \"DEFENDER_YARA_TEST_MARKER\" condition: $m }"
+                .to_string(),
+        )];
+        let engine = compile_yara(&sources, &[], false).unwrap();
+        let mut scanner = yara_x::Scanner::new(&engine.rules);
+
+        let dir = env::temp_dir().join(format!("defender-test-yara-{}", now_secs()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("notes.txt");
+        let content = b"hello DEFENDER_YARA_TEST_MARKER world";
+        fs::write(&p, content).unwrap();
+        let f = score_file(
+            &p,
+            content.len() as u64,
+            64 * 1024 * 1024,
+            &HashSet::new(),
+            Some(&mut scanner),
+        );
+        assert_eq!(f.score, 42, "reasons: {:?}", f.reasons);
+        assert_eq!(f.yara_matches, vec!["Marker".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yara_dir_include_dedupes() {
+        let dir = env::temp_dir().join(format!("defender-test-yara-inc-{}", now_secs()));
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join("inner.yar"),
+            "rule Inner { strings: $m = \"INNER_MARKER\" condition: $m }",
+        )
+        .unwrap();
+        fs::write(dir.join("main.yar"), "include \"sub/inner.yar\"\n").unwrap();
+        let (sources, _) =
+            collect_yara_sources(&[dir.display().to_string()], false).unwrap();
+        // Only main.yar is loaded directly; inner.yar comes via include.
+        assert_eq!(sources.len(), 1, "sources: {:?}", sources.iter().map(|s| &s.0).collect::<Vec<_>>());
+        let engine = compile_yara(&sources, &[dir.clone()], false).unwrap();
+        assert_eq!(engine.rule_count, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_yara_fails_loud() {
+        let sources = vec![(
+            "broken.yar".to_string(),
+            "rule Broken { condition: this_is_not_valid }".to_string(),
+        )];
+        assert!(compile_yara(&sources, &[], false).is_err());
+        // With allow_errors the (empty) rest still compiles.
+        assert!(compile_yara(&sources, &[], true).is_ok());
     }
 }

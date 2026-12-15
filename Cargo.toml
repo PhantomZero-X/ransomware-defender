@@ -1,13 +1,31 @@
 [package]
 name = "ransomware-defender"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Cross-platform ransomware and spyware defender MVP: file heuristics, persistence audit, process audit, canary files, and mass-change watch. No external crates."
+rust-version = "1.95"
+description = "Cross-platform ransomware and spyware defender: file heuristics, YARA rules, persistence audit, process audit, canary files, and mass-change watch."
 license = "MIT"
 
 [[bin]]
 name = "defender"
 path = "src/main.rs"
+
+[dependencies]
+# The one dependency that earns its keep: VirusTotal's pure-Rust YARA engine.
+# Default features off; only the modules public rules actually use, so we do
+# not drag in the whole zoo (crx, dex, dotnet, lnk, vt, zip, ...).
+yara-x = { version = "1.25", default-features = false, features = [
+    "constant-folding",
+    "exact-atoms",
+    "fast-regexp",
+    "pe-module",
+    "elf-module",
+    "macho-module",
+    "hash-module",
+    "math-module",
+    "string-module",
+    "time-module",
+] }
 
 [profile.release]
 opt-level = 3
