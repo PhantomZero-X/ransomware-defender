@@ -1,7 +1,8 @@
 //! defender — cross-platform ransomware / spyware defender MVP.
 //!
 //! One binary for Linux, Windows, macOS. The only dependency is yara-x
-//! (VirusTotal's pure-Rust YARA engine) — everything else is std.
+//! (VirusTotal's pure-Rust YARA engine) and notify (OS file events).
+//! Everything else is std.
 //! It is a detection layer, NOT a full antivirus. It never deletes anything
 //! on its own; quarantine only happens when you explicitly run that command.
 
@@ -267,7 +268,7 @@ USAGE:\n\
   defender processes [--json <report.json>]\n\
   defender canary init <dir>\n\
   defender canary check <dir>\n\
-  defender watch <dir> [--seconds <n>] [--threshold <n>]\n\
+  defender watch <dir> [--seconds <n>] [--threshold <n>] [--window-secs <n>] [--kill-suspects] [--poll]\n\
   defender quarantine <file> [--vault <dir>]\n\
   defender hash <file>\n\
 \n\
@@ -295,7 +296,7 @@ fn opt_values(args: &[String], name: &str) -> Vec<String> {
 fn positional_args(args: &[String]) -> Vec<String> {
     const VALUE_OPTS: &[&str] = &[
         "--yara", "--json", "--hash-list", "--max-file-mb", "--seconds",
-        "--threshold", "--vault",
+        "--threshold", "--vault", "--window-secs",
     ];
     let mut out = Vec::new();
     let mut i = 0;
@@ -1476,8 +1477,244 @@ fn snapshot(dir: &Path, depth: u32, out: &mut HashMap<PathBuf, (u64, u64)>) {
     }
 }
 
+/// Distinct changed paths inside one time window. Ransomware touches many
+/// files fast; a human editing documents does not.
+struct ChangeWindow {
+    started: std::time::Instant,
+    paths: HashSet<PathBuf>,
+    examples: Vec<String>,
+}
+
+impl ChangeWindow {
+    fn new() -> Self {
+        ChangeWindow {
+            started: std::time::Instant::now(),
+            paths: HashSet::new(),
+            examples: Vec::new(),
+        }
+    }
+    fn add(&mut self, path: &Path, label: &str) {
+        if self.paths.insert(path.to_path_buf()) && self.examples.len() < 5 {
+            self.examples.push(format!("{} {}", label, path.display()));
+        }
+    }
+}
+
+fn is_mutating(kind: notify::EventKind) -> bool {
+    use notify::EventKind::*;
+    // Access (open/close/read) is noise. Any = imprecise backend, count it.
+    matches!(kind, Create(_) | Modify(_) | Remove(_) | Any)
+}
+
+fn kind_label(kind: notify::EventKind) -> &'static str {
+    use notify::EventKind::*;
+    match kind {
+        Create(_) => "created",
+        Modify(_) => "modified",
+        Remove(_) => "removed",
+        _ => "changed",
+    }
+}
+
+/// Linux only: processes holding open file descriptors under `dir`.
+/// Filesystem events do not carry a PID, so this is best-effort attribution
+/// at alert time — the culprit may already have closed its files.
+#[cfg(target_os = "linux")]
+fn suspect_processes(dir: &Path, skip_pid: Option<u32>) -> Vec<(u32, String)> {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(pid) = name.parse::<u32>() else { continue };
+        if Some(pid) == skip_pid || pid <= 1 {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(&fd_dir) else { continue };
+        let mut hit = false;
+        for fd in fds.flatten() {
+            if let Ok(target) = fs::read_link(fd.path()) {
+                let target = PathBuf::from(
+                    target
+                        .display()
+                        .to_string()
+                        .trim_end_matches(" (deleted)")
+                        .to_string(),
+                );
+                if target.starts_with(&canon) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if hit {
+            let comm = fs::read_to_string(entry.path().join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let cmdline = fs::read(entry.path().join("cmdline"))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+                .unwrap_or_default();
+            out.push((pid, format!("{} {}", comm, cmdline.trim())));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn suspect_processes(_dir: &Path, _skip_pid: Option<u32>) -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+fn report_alert(dir: &Path, kill_suspects: bool, headline: &str, examples: &[String]) {
+    println!("[ALERT] {}", headline);
+    for e in examples {
+        println!("  {}", e);
+    }
+    let suspects = suspect_processes(dir, Some(std::process::id()));
+    if suspects.is_empty() {
+        if cfg!(target_os = "linux") {
+            println!(
+                "suspect processes: none found holding files open under {} (culprit may have already closed them)",
+                dir.display()
+            );
+        } else {
+            println!(
+                "suspect processes: filesystem events carry no PID on this OS; check Task Manager/Activity Monitor for unknown processes"
+            );
+        }
+    } else {
+        println!("suspect processes holding files open under {}:", dir.display());
+        for (pid, desc) in &suspects {
+            println!("  pid={} {}", pid, desc);
+        }
+        if kill_suspects {
+            for (pid, _) in &suspects {
+                // Explicit opt-in only (--kill-suspects). SIGTERM, not -9:
+                // give the process a chance to die cleanly, and never
+                // touch pid <= 1 or ourselves (filtered above).
+                let status = Command::new("kill")
+                    .arg("-TERM")
+                    .arg(pid.to_string())
+                    .status();
+                match status {
+                    Ok(s) if s.success() => println!("  sent SIGTERM to pid {}", pid),
+                    _ => println!("  FAILED to signal pid {} (permissions?)", pid),
+                }
+            }
+        } else {
+            println!("(not killing anything — rerun with --kill-suspects to SIGTERM these on alert)");
+        }
+    }
+    println!("Disconnect from the network, do NOT pay anything, and scan from a clean machine.");
+}
+
+fn snapshot_diff_count(
+    prev: &HashMap<PathBuf, (u64, u64)>,
+    cur: &HashMap<PathBuf, (u64, u64)>,
+) -> (usize, Vec<String>) {
+    let mut changed = 0usize;
+    let mut examples = Vec::new();
+    for (p, v) in cur {
+        match prev.get(p) {
+            Some(old) if old != v => {
+                changed += 1;
+                if examples.len() < 5 {
+                    examples.push(format!("modified {}", p.display()));
+                }
+            }
+            None => {
+                changed += 1;
+                if examples.len() < 5 {
+                    examples.push(format!("created {}", p.display()));
+                }
+            }
+            _ => {}
+        }
+    }
+    for p in prev.keys() {
+        if !cur.contains_key(p) {
+            changed += 1;
+            if examples.len() < 5 {
+                examples.push(format!("deleted {}", p.display()));
+            }
+        }
+    }
+    (changed, examples)
+}
+
+/// Old polling loop, kept as fallback for network filesystems and other
+/// places where OS events do not fire (NFS, WSL2 /mnt, inotify limits).
+fn watch_poll(
+    dir: &Path,
+    seconds: u64,
+    threshold: usize,
+    window_secs: u64,
+    kill_suspects: bool,
+) -> i32 {
+    let mut prev: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    snapshot(dir, 0, &mut prev);
+    println!(
+        "polling {} ({} files) every {}s. Alert if >={} files change per interval{}",
+        dir.display(),
+        prev.len(),
+        window_secs,
+        threshold,
+        if seconds > 0 {
+            format!(", for {}s", seconds)
+        } else {
+            ". Ctrl-C to stop.".to_string()
+        }
+    );
+    let deadline = if seconds > 0 {
+        Some(std::time::Instant::now() + Duration::from_secs(seconds))
+    } else {
+        None
+    };
+    loop {
+        std::thread::sleep(Duration::from_secs(window_secs.max(1)));
+        if check_canary(dir, false) == 2 {
+            report_alert(
+                dir,
+                kill_suspects,
+                &format!("canary tamper detected in {}", dir.display()),
+                &[],
+            );
+            return 2;
+        }
+        let mut cur: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+        snapshot(dir, 0, &mut cur);
+        let (changed, examples) = snapshot_diff_count(&prev, &cur);
+        if changed >= threshold {
+            report_alert(
+                dir,
+                kill_suspects,
+                &format!(
+                    "{} files changed within {}s in {} — mass-encryption pattern. Examples:",
+                    changed,
+                    window_secs,
+                    dir.display()
+                ),
+                &examples,
+            );
+            return 2;
+        }
+        prev = cur;
+        if let Some(d) = deadline {
+            if std::time::Instant::now() >= d {
+                break;
+            }
+        }
+    }
+    println!("watch finished, no alert");
+    0
+}
+
 fn cmd_watch(args: &[String]) -> i32 {
-    let Some(dir_arg) = args.iter().find(|a| !a.starts_with("--")).cloned() else {
+    let Some(dir_arg) = positional_args(args).into_iter().next() else {
         usage()
     };
     let dir = PathBuf::from(&dir_arg);
@@ -1491,14 +1728,71 @@ fn cmd_watch(args: &[String]) -> i32 {
     let threshold: usize = opt_value(args, "--threshold")
         .and_then(|v| v.parse().ok())
         .unwrap_or(25);
+    let window_secs: u64 = opt_value(args, "--window-secs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+        .max(1);
+    let kill_suspects = args.iter().any(|a| a == "--kill-suspects");
+    let force_poll = args.iter().any(|a| a == "--poll");
 
-    let mut prev: HashMap<PathBuf, (u64, u64)> = HashMap::new();
-    snapshot(&dir, 0, &mut prev);
+    // Already tampered before we even start? Say so immediately.
+    match check_canary(&dir, false) {
+        2 => {
+            report_alert(
+                &dir,
+                kill_suspects,
+                &format!("canary already tampered in {} before watch started", dir.display()),
+                &[],
+            );
+            return 2;
+        }
+        1 => println!(
+            "note: no canary files in {} — plant some with `defender canary init {}` for a much stronger signal",
+            dir.display(),
+            dir.display()
+        ),
+        _ => {}
+    }
+
+    if force_poll {
+        return watch_poll(&dir, seconds, threshold, window_secs, kill_suspects);
+    }
+
+    use notify::Watcher;
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = match notify::recommended_watcher(tx) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("real-time watcher unavailable ({}), falling back to polling", e);
+            return watch_poll(&dir, seconds, threshold, window_secs, kill_suspects);
+        }
+    };
+    if let Err(e) = watcher.watch(&dir, notify::RecursiveMode::Recursive) {
+        eprintln!(
+            "cannot watch {} in real time ({}), falling back to polling",
+            dir.display(),
+            e
+        );
+        return watch_poll(&dir, seconds, threshold, window_secs, kill_suspects);
+    }
+
+    let mut baseline: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    snapshot(&dir, 0, &mut baseline);
     println!(
-        "watching {} ({} files). Alert if >={} files change within 2s{}",
+        "watching {} in real time ({} backend, {} files). Alert if >={} distinct files change within {}s, or a canary is touched{}",
         dir.display(),
-        prev.len(),
+        if cfg!(target_os = "linux") {
+            "inotify"
+        } else if cfg!(target_os = "windows") {
+            "ReadDirectoryChangesW"
+        } else if cfg!(target_os = "macos") {
+            "FSEvents"
+        } else {
+            "OS"
+        },
+        baseline.len(),
         threshold,
+        window_secs,
         if seconds > 0 {
             format!(", for {}s", seconds)
         } else {
@@ -1507,73 +1801,140 @@ fn cmd_watch(args: &[String]) -> i32 {
     );
 
     let deadline = if seconds > 0 {
-        Some(now_secs() + seconds)
+        Some(std::time::Instant::now() + Duration::from_secs(seconds))
     } else {
         None
     };
-    let mut alerted = false;
+    let mut window: Option<ChangeWindow> = None;
+    let mut last_canary_check = std::time::Instant::now();
+    let mut watch_errors = 0u32;
+
     loop {
-        std::thread::sleep(Duration::from_millis(2000));
-        if check_canary(&dir, false) == 2 {
-            println!("[ALERT] canary tamper detected in {}", dir.display());
-            alerted = true;
-            break;
-        }
-        let mut cur: HashMap<PathBuf, (u64, u64)> = HashMap::new();
-        snapshot(&dir, 0, &mut cur);
-        let mut changed = 0usize;
-        let mut examples: Vec<String> = Vec::new();
-        for (p, v) in &cur {
-            match prev.get(p) {
-                Some(old) if old != v => {
-                    changed += 1;
-                    if examples.len() < 5 {
-                        examples.push(format!("modified {}", p.display()));
-                    }
-                }
-                None => {
-                    changed += 1;
-                    if examples.len() < 5 {
-                        examples.push(format!("created {}", p.display()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        for p in prev.keys() {
-            if !cur.contains_key(p) {
-                changed += 1;
-                if examples.len() < 5 {
-                    examples.push(format!("deleted {}", p.display()));
-                }
-            }
-        }
-        if changed >= threshold {
-            println!(
-                "[ALERT] {} files changed in 2s in {} — mass-encryption pattern. Examples:",
-                changed,
-                dir.display()
-            );
-            for e in &examples {
-                println!("  {}", e);
-            }
-            alerted = true;
-            break;
-        }
-        prev = cur;
         if let Some(d) = deadline {
-            if now_secs() >= d {
+            if std::time::Instant::now() >= d {
                 break;
             }
         }
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Ok(event)) => {
+                if event.need_rescan() {
+                    // Kernel queue overflowed or backend lost track: diff
+                    // against baseline instead of trusting the event stream.
+                    eprintln!("watch event overflow — rescanning {} to diff against baseline", dir.display());
+                    if check_canary(&dir, false) == 2 {
+                        report_alert(
+                            &dir,
+                            kill_suspects,
+                            &format!("canary tamper detected in {}", dir.display()),
+                            &[],
+                        );
+                        return 2;
+                    }
+                    let mut cur: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+                    snapshot(&dir, 0, &mut cur);
+                    let (changed, examples) = snapshot_diff_count(&baseline, &cur);
+                    baseline = cur;
+                    if changed >= threshold {
+                        report_alert(
+                            &dir,
+                            kill_suspects,
+                            &format!(
+                                "{} files changed in {} (found on rescan) — mass-encryption pattern. Examples:",
+                                changed,
+                                dir.display()
+                            ),
+                            &examples,
+                        );
+                        return 2;
+                    }
+                    continue;
+                }
+                if !is_mutating(event.kind) {
+                    continue;
+                }
+                for path in &event.paths {
+                    // Canary touched: verify immediately, do not wait for
+                    // the mass-change threshold.
+                    let is_canary = path
+                        .file_name()
+                        .map(|n| CANARY_NAMES.contains(&n.to_string_lossy().as_ref()))
+                        .unwrap_or(false);
+                    if is_canary && check_canary(&dir, false) == 2 {
+                        report_alert(
+                            &dir,
+                            kill_suspects,
+                            &format!("canary tamper detected in {}", dir.display()),
+                            &[format!("{} {}", kind_label(event.kind), path.display())],
+                        );
+                        return 2;
+                    }
+                    let w = window.get_or_insert_with(ChangeWindow::new);
+                    w.add(path, kind_label(event.kind));
+                }
+                if let Some(w) = &window {
+                    if w.paths.len() >= threshold {
+                        report_alert(
+                            &dir,
+                            kill_suspects,
+                            &format!(
+                                "{} distinct files changed within {}s in {} — mass-encryption pattern. Examples:",
+                                w.paths.len(),
+                                window_secs,
+                                dir.display()
+                            ),
+                            &w.examples.clone(),
+                        );
+                        return 2;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                watch_errors += 1;
+                eprintln!("watch error ({}): {}", watch_errors, e);
+                if watch_errors >= 10 {
+                    eprintln!("too many watch errors, falling back to polling");
+                    let remaining = deadline
+                        .map(|d| d.saturating_duration_since(std::time::Instant::now()).as_secs())
+                        .unwrap_or(0);
+                    return watch_poll(&dir, remaining, threshold, window_secs, kill_suspects);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("watch channel disconnected, falling back to polling");
+                let remaining = deadline
+                    .map(|d| d.saturating_duration_since(std::time::Instant::now()).as_secs())
+                    .unwrap_or(0);
+                return watch_poll(&dir, remaining, threshold, window_secs, kill_suspects);
+            }
+        }
+
+        // Expire a quiet window; slow drip below threshold is not an alert
+        // (the canary is the backstop for that).
+        if let Some(w) = &window {
+            if w.started.elapsed() >= Duration::from_secs(window_secs) {
+                window = None;
+            }
+        }
+        // Belt and braces: verify canaries periodically even if the OS
+        // event stream silently drops something (network FS, WSL2, ...).
+        if last_canary_check.elapsed() >= Duration::from_secs(5) {
+            last_canary_check = std::time::Instant::now();
+            if check_canary(&dir, false) == 2 {
+                report_alert(
+                    &dir,
+                    kill_suspects,
+                    &format!("canary tamper detected in {}", dir.display()),
+                    &[],
+                );
+                return 2;
+            }
+        }
     }
-    if alerted {
-        2
-    } else {
-        println!("watch finished, no alert");
-        0
-    }
+    println!("watch finished, no alert");
+    0
 }
+
 
 // ---------------------------------------------------------------- quarantine
 
@@ -1751,6 +2112,43 @@ mod tests {
         assert_eq!(sources.len(), 1, "sources: {:?}", sources.iter().map(|s| &s.0).collect::<Vec<_>>());
         let engine = compile_yara(&sources, &[dir.clone()], false).unwrap();
         assert_eq!(engine.rule_count, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_window_counts_distinct_paths() {
+        let mut w = ChangeWindow::new();
+        w.add(Path::new("/x/a.txt"), "modified");
+        w.add(Path::new("/x/a.txt"), "modified");
+        w.add(Path::new("/x/b.txt"), "created");
+        assert_eq!(w.paths.len(), 2);
+        assert_eq!(w.examples.len(), 2);
+    }
+
+    #[test]
+    fn mutating_event_kinds() {
+        use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
+        use notify::EventKind::*;
+        assert!(is_mutating(Create(CreateKind::Any)));
+        assert!(is_mutating(Modify(ModifyKind::Any)));
+        assert!(is_mutating(Remove(RemoveKind::Any)));
+        assert!(!is_mutating(Access(AccessKind::Any)));
+        assert!(!is_mutating(Other));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn suspect_processes_finds_open_files() {
+        let dir = env::temp_dir().join(format!("defender-test-suspect-{}", now_secs()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = File::create(dir.join("held.txt")).unwrap();
+        let suspects = suspect_processes(&dir, None);
+        assert!(
+            suspects.iter().any(|(pid, _)| *pid == std::process::id()),
+            "suspects: {:?}",
+            suspects
+        );
+        drop(f);
         let _ = fs::remove_dir_all(&dir);
     }
 

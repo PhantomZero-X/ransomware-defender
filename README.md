@@ -2,10 +2,12 @@
 
 [![CI](https://github.com/PhantomZero-X/ransomware-defender/actions/workflows/ci.yml/badge.svg)](https://github.com/PhantomZero-X/ransomware-defender/actions/workflows/ci.yml)
 
-Cross-platform Rust CLI (Linux, Windows, macOS). One binary. The only
-dependency is [yara-x](https://github.com/VirusTotal/yara-x), VirusTotal's
-pure-Rust YARA engine — because writing a half-assed YARA clone would be
-worse than useless. Everything else is std.
+Cross-platform Rust CLI (Linux, Windows, macOS). One binary. Two
+dependencies earn their keep: [yara-x](https://github.com/VirusTotal/yara-x),
+VirusTotal's pure-Rust YARA engine (writing a half-assed YARA clone would be
+worse than useless), and [notify](https://github.com/notify-rs/notify) for
+real-time OS file events (inotify / ReadDirectoryChangesW / FSEvents).
+Everything else is std.
 
 ## Brutal honesty first
 
@@ -66,9 +68,16 @@ defender processes
 defender canary init ~/Documents
 defender canary check ~/Documents
 
-# Watch a folder: alert on canary tamper or mass file changes (encryption)
+# Watch a folder in real time (inotify / ReadDirectoryChangesW / FSEvents):
+# alert the instant a canary is touched, or >=threshold distinct files
+# change within the window (mass-encryption pattern). On Linux the alert
+# names processes holding files open in the folder; --kill-suspects
+# SIGTERMs them (opt-in, never default). --poll forces the old snapshot
+# polling for network filesystems where OS events do not fire.
 defender watch ~/Documents
-defender watch ~/Documents --seconds 3600 --threshold 25
+defender watch ~/Documents --seconds 3600 --threshold 25 --window-secs 2
+defender watch ~/Documents --kill-suspects
+defender watch ~/Documents --poll
 
 # Move a suspect file into a vault (renamed so it cannot run), never delete
 defender quarantine ~/Downloads/suspicious.exe --vault ~/quarantine
@@ -144,13 +153,11 @@ Only use hashes from sources you trust — a poisoned list flags innocent files.
 
 ## Roadmap (in order of actual value)
 
-1. **Real-time file events** instead of 2s polling (fanotify on Linux, ETW on
-   Windows, FSEvents on macOS), with automatic process kill on canary tamper.
-2. **Network audit**: map processes to outbound connections, flag unknown
+1. **Network audit**: map processes to outbound connections, flag unknown
    destinations and beaconing intervals.
-3. **Tauri GUI** (Rust core + TypeScript UI) with scheduled scans and alerts.
-4. **Signed hash/rule feed updates** so detection data stays fresh.
-5. **Android companion** that checks installed-app permissions, accessibility
+2. **Tauri GUI** (Rust core + TypeScript UI) with scheduled scans and alerts.
+3. **Signed hash/rule feed updates** so detection data stays fresh.
+4. **Android companion** that checks installed-app permissions, accessibility
    services, and device-admin apps (the usual spyware footholds), and points
    Pegasus worries at MVT.
 

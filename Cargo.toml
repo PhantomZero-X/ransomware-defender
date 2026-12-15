@@ -1,6 +1,6 @@
 [package]
 name = "ransomware-defender"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Cross-platform ransomware and spyware defender: file heuristics, YARA rules, persistence audit, process audit, canary files, and mass-change watch."
@@ -11,7 +11,8 @@ name = "defender"
 path = "src/main.rs"
 
 [dependencies]
-# The one dependency that earns its keep: VirusTotal's pure-Rust YARA engine.
+# Dependencies that earn their keep: VirusTotal's pure-Rust YARA engine
+# and notify (inotify / ReadDirectoryChangesW / FSEvents real-time events).
 # Default features off; only the modules public rules actually use, so we do
 # not drag in the whole zoo (crx, dex, dotnet, lnk, vt, zip, ...).
 yara-x = { version = "1.25", default-features = false, features = [
@@ -26,6 +27,7 @@ yara-x = { version = "1.25", default-features = false, features = [
     "string-module",
     "time-module",
 ] }
+notify = "9"
 
 [profile.release]
 opt-level = 3

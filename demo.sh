@@ -48,4 +48,14 @@ printf 'hello DEFENDER_DEMO_MARKER world' > "$DIR/marked.txt"
 echo "yara scan exit code: $? (0 = below HIGH, the +42 still shows)"
 
 echo
+echo "=== real-time watch (expect instant ALERT on canary tamper, exit 2) ==="
+"$BIN" canary init "$DIR/watched" >/dev/null
+"$BIN" watch "$DIR/watched" --seconds 15 &
+WATCH_PID=$!
+sleep 1
+echo "tamper" >> "$DIR/watched/AAA_defender_canary.txt"
+wait $WATCH_PID
+echo "watch exit code: $?"
+
+echo
 echo "demo files left in $DIR for inspection"
