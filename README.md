@@ -1,5 +1,7 @@
 # defender — ransomware / spyware defender
 
+[![CI](https://github.com/PhantomZero-X/ransomware-defender/actions/workflows/ci.yml/badge.svg)](https://github.com/PhantomZero-X/ransomware-defender/actions/workflows/ci.yml)
+
 Cross-platform Rust CLI (Linux, Windows, macOS). One binary. The only
 dependency is [yara-x](https://github.com/VirusTotal/yara-x), VirusTotal's
 pure-Rust YARA engine — because writing a half-assed YARA clone would be
@@ -30,6 +32,9 @@ cargo test
 ```
 
 Build on each OS you want to run it on — a Linux binary will not run on Windows.
+Or grab a prebuilt binary from the latest
+[CI run's artifacts](https://github.com/PhantomZero-X/ransomware-defender/actions/workflows/ci.yml)
+(Linux, Windows, macOS — built and smoke-tested on every push).
 
 ## Commands
 
@@ -139,14 +144,13 @@ Only use hashes from sources you trust — a poisoned list flags innocent files.
 
 ## Roadmap (in order of actual value)
 
-1. **CI workflow** — real Linux/Windows/macOS test runs on every push.
-2. **Real-time file events** instead of 2s polling (fanotify on Linux, ETW on
+1. **Real-time file events** instead of 2s polling (fanotify on Linux, ETW on
    Windows, FSEvents on macOS), with automatic process kill on canary tamper.
-3. **Network audit**: map processes to outbound connections, flag unknown
+2. **Network audit**: map processes to outbound connections, flag unknown
    destinations and beaconing intervals.
-4. **Tauri GUI** (Rust core + TypeScript UI) with scheduled scans and alerts.
-5. **Signed hash/rule feed updates** so detection data stays fresh.
-6. **Android companion** that checks installed-app permissions, accessibility
+3. **Tauri GUI** (Rust core + TypeScript UI) with scheduled scans and alerts.
+4. **Signed hash/rule feed updates** so detection data stays fresh.
+5. **Android companion** that checks installed-app permissions, accessibility
    services, and device-admin apps (the usual spyware footholds), and points
    Pegasus worries at MVT.
 
