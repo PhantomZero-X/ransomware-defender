@@ -1,0 +1,1317 @@
+//! defender — cross-platform ransomware / spyware defender MVP.
+//!
+//! Std-only Rust: no external crates, one binary for Linux, Windows, macOS.
+//! It is a detection layer, NOT a full antivirus. It never deletes anything
+//! on its own; quarantine only happens when you explicitly run that command.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// ---------------------------------------------------------------- SHA-256
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) =
+            (state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g; g = f; f = e;
+            e = d.wrapping_add(t1);
+            d = c; c = b; b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = std::cmp::min(64 - self.buf_len, data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buf_len != 56 {
+            self.update(&[0]);
+        }
+        // Append length without inflating `total` further in a harmful way:
+        // update() already ran, so feed the 8 length bytes manually.
+        let len_bytes = bit_len.to_be_bytes();
+        self.buf[56..64].copy_from_slice(&len_bytes);
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        self.state.iter().map(|v| format!("{:08x}", v)).collect()
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Hash a file by streaming. Also returns byte histogram + first 8 bytes.
+fn hash_file(path: &Path) -> io::Result<(String, [u64; 256], Vec<u8>)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut counts = [0u64; 256];
+    let mut head: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let data = &chunk[..n];
+        if head.len() < 8 {
+            head.extend_from_slice(&data[..std::cmp::min(8 - head.len(), n)]);
+        }
+        for &b in data {
+            counts[b as usize] += 1;
+        }
+        hasher.update(data);
+    }
+    Ok((hasher.finalize(), counts, head))
+}
+
+fn entropy(counts: &[u64; 256]) -> f64 {
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let mut e = 0.0f64;
+    for &c in counts.iter() {
+        if c > 0 {
+            let p = c as f64 / total as f64;
+            e -= p * p.log2();
+        }
+    }
+    e
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn home_dir() -> PathBuf {
+    if let Ok(h) = env::var("HOME") {
+        if !h.is_empty() {
+            return PathBuf::from(h);
+        }
+    }
+    if let Ok(h) = env::var("USERPROFILE") {
+        return PathBuf::from(h);
+    }
+    PathBuf::from(".")
+}
+
+fn verdict(score: u32) -> &'static str {
+    match score {
+        80..=u32::MAX => "CRITICAL",
+        50..=79 => "HIGH",
+        30..=49 => "SUSPICIOUS",
+        1..=29 => "LOW",
+        _ => "CLEAN",
+    }
+}
+
+#[derive(Clone)]
+struct Finding {
+    path: String,
+    score: u32,
+    size: u64,
+    sha256: String,
+    entropy: f64,
+    reasons: Vec<String>,
+}
+
+impl Finding {
+    fn to_json(&self) -> String {
+        let reasons: Vec<String> = self
+            .reasons
+            .iter()
+            .map(|r| format!("\"{}\"", json_escape(r)))
+            .collect();
+        format!(
+            "{{\"path\":\"{}\",\"score\":{},\"verdict\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"entropy\":{:.3},\"reasons\":[{}]}}",
+            json_escape(&self.path),
+            self.score,
+            verdict(self.score),
+            self.size,
+            self.sha256,
+            self.entropy,
+            reasons.join(",")
+        )
+    }
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "defender {} — ransomware / spyware defender MVP (detection layer, not a full AV)\n\
+\n\
+USAGE:\n\
+  defender scan <path> [--json <report.json>] [--hash-list <file>] [--max-file-mb <n>] [--include-dev-dirs] [--all]\n\
+  defender persistence [--json <report.json>]\n\
+  defender processes [--json <report.json>]\n\
+  defender canary init <dir>\n\
+  defender canary check <dir>\n\
+  defender watch <dir> [--seconds <n>] [--threshold <n>]\n\
+  defender quarantine <file> [--vault <dir>]\n\
+  defender hash <file>\n\
+\n\
+Exit codes: 0 = nothing serious, 2 = HIGH/CRITICAL finding or canary tamper, 1 = error.\n\
+Nothing is ever deleted automatically. Quarantine only moves a file you name.",
+        env!("CARGO_PKG_VERSION")
+    );
+    exit(1);
+}
+
+fn opt_value(args: &[String], name: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].clone())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        usage();
+    }
+    let code = match args[0].as_str() {
+        "scan" => cmd_scan(&args[1..]),
+        "persistence" => cmd_persistence(&args[1..]),
+        "processes" => cmd_processes(&args[1..]),
+        "canary" => cmd_canary(&args[1..]),
+        "watch" => cmd_watch(&args[1..]),
+        "quarantine" => cmd_quarantine(&args[1..]),
+        "hash" => cmd_hash(&args[1..]),
+        "-h" | "--help" | "help" => usage(),
+        other => {
+            eprintln!("unknown command: {}", other);
+            usage();
+        }
+    };
+    exit(code);
+}
+
+fn cmd_hash(args: &[String]) -> i32 {
+    let Some(path) = args.first() else { usage() };
+    match hash_file(Path::new(path)) {
+        Ok((hex, counts, _)) => {
+            println!("{}  {}  entropy={:.3}", hex, path, entropy(&counts));
+            0
+        }
+        Err(e) => {
+            eprintln!("hash failed: {}", e);
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- scan
+
+const EXEC_EXTS: &[&str] = &[
+    "exe", "dll", "scr", "com", "msi", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf",
+    "wsh", "hta", "jar", "apk", "dmg", "pkg", "deb", "rpm", "appimage", "elf", "so", "dylib",
+    "sh", "bash", "zsh", "run", "bin",
+];
+const SCRIPT_EXTS: &[&str] = &["bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash", "zsh", "py", "pl", "rb"];
+const DOC_EXTS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "jpg", "jpeg", "png", "gif", "txt",
+    "mp3", "mp4", "zip", "rar", "7z",
+];
+const RANSOM_EXTS: &[&str] = &[
+    "locked", "encrypted", "crypted", "crypt", "enc", "ransom", "locky", "cerber", "zepto",
+    "odin", "thor", "aesir", "wncry", "wncrypt", "wcry", "petya", "ryk", "conti", "lockbit",
+];
+/// Strings that almost never appear in innocent scripts. Detection only.
+const BAD_STRINGS: &[(&str, u32, &str)] = &[
+    ("vssadmin delete shadows", 60, "deletes shadow copies (classic ransomware move)"),
+    ("vssadmin.exe delete", 60, "deletes shadow copies (classic ransomware move)"),
+    ("bcdedit /set {default} recoveryenabled no", 55, "disables Windows recovery"),
+    ("wbadmin delete catalog", 55, "deletes Windows backups"),
+    ("cipher /w:", 40, "wipes free space to block file recovery"),
+    ("shadowcopy delete", 55, "deletes shadow copies"),
+    ("invoke-expression", 25, "PowerShell dynamic code execution"),
+    ("downloadstring", 35, "downloads and runs remote code"),
+    ("downloadfile", 25, "downloads a remote file"),
+    ("frombase64string", 20, "decodes hidden base64 payload"),
+    ("-enc ", 20, "encoded PowerShell command"),
+    ("curl -s http", 15, "silent remote download"),
+    ("wget -q http", 15, "silent remote download"),
+    ("| sh\n", 30, "pipes remote content straight into a shell"),
+    ("| sh -", 30, "pipes remote content straight into a shell"),
+    ("| bash\n", 30, "pipes remote content straight into a shell"),
+    ("| bash -", 30, "pipes remote content straight into a shell"),
+    ("chmod +x /tmp", 25, "makes a temp file executable"),
+    ("nc -e ", 40, "netcat reverse shell pattern"),
+    ("bash -i >& /dev/tcp", 45, "bash reverse shell pattern"),
+    ("your files have been encrypted", 60, "ransom-note text"),
+    ("all your files are encrypted", 60, "ransom-note text"),
+    ("decrypt your files", 40, "ransom-note text"),
+    ("pay the ransom", 50, "ransom-note text"),
+    ("bitcoin wallet", 20, "ransom payment text"),
+];
+
+fn extension_of(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or("").to_lowercase()
+}
+
+fn is_hidden(path: &Path, name: &str) -> bool {
+    if name.starts_with('.') && name.len() > 1 {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(m) = fs::metadata(path) {
+            return m.file_attributes() & 0x2 != 0; // FILE_ATTRIBUTE_HIDDEN
+        }
+    }
+    let _ = path;
+    false
+}
+
+fn is_executable_perm(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = fs::metadata(path) {
+            return m.permissions().mode() & 0o111 != 0;
+        }
+    }
+    let _ = path;
+    false
+}
+
+fn in_risky_location(path_str: &str) -> bool {
+    let p = path_str.to_lowercase().replace('\\', "/");
+    [
+        "/tmp/", "/var/tmp/", "/dev/shm/", "/downloads/", "/download/", "/appdata/",
+        "/temp/", "/users/public/", "/programdata/", "/.cache/",
+    ]
+    .iter()
+    .any(|needle| p.contains(needle))
+}
+
+fn score_file(
+    path: &Path,
+    size: u64,
+    max_bytes: u64,
+    bad_hashes: &HashSet<String>,
+) -> Finding {
+    let path_str = path.display().to_string();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let ext = extension_of(&name);
+    let mut score: u32 = 0;
+    let mut reasons: Vec<String> = Vec::new();
+    let add = |pts: u32, why: &str, score: &mut u32, reasons: &mut Vec<String>| {
+        *score += pts;
+        reasons.push(format!("+{} {}", pts, why));
+    };
+
+    // --- name-based heuristics (cheap, run even on huge files) ---
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() >= 3 {
+        let prev = parts[parts.len() - 2];
+        if DOC_EXTS.contains(&prev) && EXEC_EXTS.contains(&ext.as_str()) {
+            add(45, "double extension disguising an executable as a document", &mut score, &mut reasons);
+        }
+    }
+    if RANSOM_EXTS.contains(&ext.as_str()) {
+        add(50, "extension associated with ransomware-encrypted files", &mut score, &mut reasons);
+    }
+    let ransom_note_names = [
+        "readme_decrypt", "how_to_decrypt", "how to decrypt", "decrypt_instructions",
+        "recover_files", "restore_files", "your_files_are_encrypted", "ransom_note",
+        "how_to_recover", "help_decrypt", "attention!!!",
+    ];
+    if ransom_note_names.iter().any(|n| name.contains(n)) {
+        add(50, "filename matches a ransom note", &mut score, &mut reasons);
+    }
+    let is_exec_ext = EXEC_EXTS.contains(&ext.as_str());
+    let is_script = SCRIPT_EXTS.contains(&ext.as_str());
+    if is_exec_ext {
+        add(10, "executable/script file type", &mut score, &mut reasons);
+        if in_risky_location(&path_str) {
+            add(30, "executable in a download/temp/cache location", &mut score, &mut reasons);
+        }
+    }
+    if is_hidden(path, &name) && (is_exec_ext || is_executable_perm(path)) {
+        add(25, "hidden executable", &mut score, &mut reasons);
+    }
+    if is_executable_perm(path) && ext.is_empty() && in_risky_location(&path_str) {
+        add(25, "extensionless executable in a risky location", &mut score, &mut reasons);
+    }
+
+    // --- content heuristics ---
+    let mut sha = String::new();
+    let mut ent = 0.0f64;
+    if size <= max_bytes {
+        if let Ok((hex, counts, head)) = hash_file(path) {
+            ent = entropy(&counts);
+            if bad_hashes.contains(&hex) {
+                add(100, "SHA-256 matches your known-malware hash list", &mut score, &mut reasons);
+            }
+            sha = hex;
+
+            let is_pe = head.starts_with(b"MZ");
+            let is_elf = head.starts_with(&[0x7f, b'E', b'L', b'F']);
+            let is_macho = head.len() >= 4
+                && (head[..4] == [0xfe, 0xed, 0xfa, 0xce]
+                    || head[..4] == [0xcf, 0xfa, 0xed, 0xfe]
+                    || head[..4] == [0xca, 0xfe, 0xba, 0xbe]);
+            let claims_doc = DOC_EXTS.contains(&ext.as_str());
+            if (is_pe || is_elf || is_macho) && claims_doc {
+                add(40, "executable binary disguised with a document/media extension", &mut score, &mut reasons);
+            }
+            if (is_pe || is_elf || is_macho) && ent > 7.2 && size > 4096 {
+                add(25, "high-entropy executable (packed/encrypted payload?)", &mut score, &mut reasons);
+            }
+            if is_script && ent > 6.5 && size > 1024 {
+                add(20, "high-entropy script (obfuscated payload?)", &mut score, &mut reasons);
+            }
+        }
+        // Text scan for scripts and small text files.
+        if size <= 2 * 1024 * 1024 && (is_script || ext == "txt" || ext == "md" || ext == "html" || ext.is_empty()) {
+            if let Ok(bytes) = fs::read(path) {
+                // Skip obvious binaries.
+                if !bytes.iter().take(4096).any(|&b| b == 0) {
+                    let text = String::from_utf8_lossy(&bytes).to_lowercase();
+                    for (needle, pts, why) in BAD_STRINGS {
+                        if text.contains(needle) {
+                            add(*pts, why, &mut score, &mut reasons);
+                        }
+                    }
+                    // Very long base64 blob inside a script = hidden payload.
+                    if is_script {
+                        let longest = text
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='))
+                            .map(|t| t.len())
+                            .max()
+                            .unwrap_or(0);
+                        if longest > 2000 {
+                            add(25, "very long base64-looking blob inside a script", &mut score, &mut reasons);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        reasons.push(format!("content not hashed: larger than {} MB limit", max_bytes / 1024 / 1024));
+    }
+
+    Finding {
+        path: path_str,
+        score,
+        size,
+        sha256: sha,
+        entropy: ent,
+        reasons,
+    }
+}
+
+fn cmd_scan(args: &[String]) -> i32 {
+    let Some(root_arg) = args.iter().find(|a| !a.starts_with("--")).cloned() else {
+        usage()
+    };
+    let root = PathBuf::from(&root_arg);
+    if !root.exists() {
+        eprintln!("path does not exist: {}", root_arg);
+        return 1;
+    }
+    let max_mb: u64 = opt_value(args, "--max-file-mb")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let include_dev = args.iter().any(|a| a == "--include-dev-dirs");
+    let show_all = args.iter().any(|a| a == "--all");
+
+    let mut bad_hashes: HashSet<String> = HashSet::new();
+    if let Some(list_path) = opt_value(args, "--hash-list") {
+        match fs::read_to_string(&list_path) {
+            Ok(content) => {
+                for line in content.lines() {
+                    let h = line.trim().to_lowercase();
+                    if h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+                        bad_hashes.insert(h);
+                    }
+                }
+                println!("loaded {} known-bad hashes from {}", bad_hashes.len(), list_path);
+            }
+            Err(e) => {
+                eprintln!("cannot read hash list {}: {}", list_path, e);
+                return 1;
+            }
+        }
+    }
+
+    let skip_dirs: HashSet<&str> = if include_dev {
+        HashSet::new()
+    } else {
+        [".git", "node_modules", "target"].into_iter().collect()
+    };
+
+    let started = now_secs();
+    let mut scanned: u64 = 0;
+    let mut skipped: u64 = 0;
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.clone()];
+
+    while let Some(dir) = stack.pop() {
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            skipped += 1;
+            continue;
+        }
+        if meta.is_file() {
+            scanned += 1;
+            let f = score_file(&dir, meta.len(), max_mb * 1024 * 1024, &bad_hashes);
+            if f.score > 0 {
+                findings.push(f);
+            }
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if skip_dirs.contains(name.as_str()) {
+                        skipped += 1;
+                    } else {
+                        stack.push(p);
+                    }
+                }
+                Ok(t) if t.is_file() => stack.push(p),
+                _ => skipped += 1,
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| b.score.cmp(&a.score));
+    let critical = findings.iter().filter(|f| f.score >= 80).count();
+    let high = findings.iter().filter(|f| (50..80).contains(&f.score)).count();
+    let suspicious = findings.iter().filter(|f| (30..50).contains(&f.score)).count();
+    let low = findings.iter().filter(|f| (1..30).contains(&f.score)).count();
+
+    println!(
+        "scanned {} files under {} ({} skipped, {}s)",
+        scanned,
+        root.display(),
+        skipped,
+        now_secs().saturating_sub(started)
+    );
+    println!(
+        "findings: {} CRITICAL, {} HIGH, {} SUSPICIOUS, {} LOW",
+        critical, high, suspicious, low
+    );
+    let shown: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| show_all || f.score >= 30)
+        .take(100)
+        .collect();
+    for f in &shown {
+        println!("\n[{} {}] {}", verdict(f.score), f.score, f.path);
+        if !f.sha256.is_empty() {
+            println!("  sha256={} size={} entropy={:.2}", f.sha256, f.size, f.entropy);
+        }
+        for r in &f.reasons {
+            println!("  {}", r);
+        }
+    }
+    if shown.is_empty() && low > 0 {
+        println!("only LOW findings (normal executables etc.) — rerun with --all to see them");
+    }
+    if critical + high == 0 && suspicious == 0 {
+        println!("nothing serious found. That is NOT proof the machine is clean — heuristics miss new malware.");
+    }
+
+    if let Some(report) = opt_value(args, "--json") {
+        let items: Vec<String> = findings.iter().map(|f| f.to_json()).collect();
+        let json = format!(
+            "{{\"tool\":\"defender\",\"version\":\"{}\",\"scanned\":{},\"skipped\":{},\"root\":\"{}\",\"findings\":[{}]}}\n",
+            env!("CARGO_PKG_VERSION"),
+            scanned,
+            skipped,
+            json_escape(&root.display().to_string()),
+            items.join(",")
+        );
+        match fs::write(&report, json) {
+            Ok(_) => println!("\nreport written to {}", report),
+            Err(e) => eprintln!("cannot write report {}: {}", report, e),
+        }
+    }
+
+    if critical + high > 0 {
+        2
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------- persistence
+
+fn audit_entry(location: &str, detail: &str, findings: &mut Vec<Finding>) {
+    let lower = detail.to_lowercase();
+    let mut score = 10u32;
+    let mut reasons = vec!["+10 auto-start / persistence entry".to_string()];
+    let bump = |pts: u32, why: &str, score: &mut u32, reasons: &mut Vec<String>| {
+        *score += pts;
+        reasons.push(format!("+{} {}", pts, why));
+    };
+    if in_risky_location(&lower) {
+        bump(35, "runs from a temp/download/cache location", &mut score, &mut reasons);
+    }
+    for (needle, pts, why) in BAD_STRINGS {
+        if lower.contains(needle) {
+            bump(*pts, why, &mut score, &mut reasons);
+        }
+    }
+    if lower.contains("powershell") && (lower.contains("-w hidden") || lower.contains("-windowstyle hidden")) {
+        bump(35, "hidden PowerShell window", &mut score, &mut reasons);
+    }
+    if lower.contains("base64") || lower.contains("-enc ") {
+        bump(20, "encoded/obfuscated command", &mut score, &mut reasons);
+    }
+    findings.push(Finding {
+        path: format!("{} :: {}", location, detail.trim()),
+        score,
+        size: 0,
+        sha256: String::new(),
+        entropy: 0.0,
+        reasons,
+    });
+}
+
+fn audit_dir_files(dir: &Path, label: &str, findings: &mut Vec<Finding>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let content = fs::read_to_string(&p).unwrap_or_default();
+        // Pull the interesting lines; fall back to the filename.
+        let mut lines: Vec<String> = content
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                l.starts_with("Exec=")
+                    || l.starts_with("ExecStart=")
+                    || l.contains("<string>/")
+                    || l.starts_with("Program")
+            })
+            .map(|l| l.trim().to_string())
+            .collect();
+        if lines.is_empty() {
+            lines.push(p.display().to_string());
+        }
+        for line in lines {
+            audit_entry(&format!("{} {}", label, p.display()), &line, findings);
+        }
+    }
+}
+
+fn audit_text_file(path: &Path, label: &str, findings: &mut Vec<Finding>) {
+    let Ok(content) = fs::read_to_string(path) else { return };
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let lower = t.to_lowercase();
+        // Only surface lines that look like they fetch/run/hide something,
+        // otherwise every shell rc and crontab becomes noise.
+        let interesting = [
+            "curl", "wget", "/tmp/", "/dev/shm", "base64", "nc -", "python -c",
+            "powershell", "chmod +x", "| sh", "| bash", "nohup", "socat",
+        ]
+        .iter()
+        .any(|n| lower.contains(n));
+        if interesting {
+            audit_entry(&format!("{} {}", label, path.display()), t, findings);
+        }
+    }
+}
+
+fn run_capture(program: &str, args: &[&str]) -> String {
+    Command::new(program)
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+fn cmd_persistence(args: &[String]) -> i32 {
+    let home = home_dir();
+    let mut findings: Vec<Finding> = Vec::new();
+
+    if cfg!(target_os = "linux") {
+        audit_dir_files(&home.join(".config/autostart"), "autostart", &mut findings);
+        audit_dir_files(&home.join(".config/systemd/user"), "systemd-user", &mut findings);
+        audit_dir_files(Path::new("/etc/systemd/system"), "systemd-system", &mut findings);
+        audit_dir_files(Path::new("/etc/cron.d"), "cron.d", &mut findings);
+        audit_text_file(Path::new("/etc/crontab"), "crontab", &mut findings);
+        for rc in [".bashrc", ".zshrc", ".profile", ".bash_profile"] {
+            audit_text_file(&home.join(rc), "shell-rc", &mut findings);
+        }
+        let user = env::var("USER").unwrap_or_default();
+        if !user.is_empty() {
+            audit_text_file(
+                &PathBuf::from(format!("/var/spool/cron/crontabs/{}", user)),
+                "user-crontab",
+                &mut findings,
+            );
+        }
+    } else if cfg!(target_os = "macos") {
+        audit_dir_files(&home.join("Library/LaunchAgents"), "LaunchAgents", &mut findings);
+        audit_dir_files(Path::new("/Library/LaunchAgents"), "LaunchAgents-system", &mut findings);
+        audit_dir_files(Path::new("/Library/LaunchDaemons"), "LaunchDaemons", &mut findings);
+        for rc in [".zshrc", ".bash_profile", ".profile"] {
+            audit_text_file(&home.join(rc), "shell-rc", &mut findings);
+        }
+    } else if cfg!(target_os = "windows") {
+        for key in [
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+            "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+        ] {
+            let out = run_capture("reg", &["query", key]);
+            for line in out.lines() {
+                let t = line.trim();
+                if t.contains("REG_") {
+                    audit_entry(key, t, &mut findings);
+                }
+            }
+        }
+        if let Ok(appdata) = env::var("APPDATA") {
+            audit_dir_files(
+                &PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
+                "startup-folder",
+                &mut findings,
+            );
+        }
+        let out = run_capture("schtasks", &["/query", "/fo", "LIST"]);
+        for line in out.lines() {
+            let t = line.trim();
+            if let Some(name) = t.strip_prefix("TaskName:") {
+                let name = name.trim();
+                // Skip the huge built-in Microsoft task tree; it is noise.
+                if !name.starts_with("\\Microsoft\\") {
+                    audit_entry("scheduled-task", name, &mut findings);
+                }
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| b.score.cmp(&a.score));
+    println!("persistence entries found: {}", findings.len());
+    println!("LOW entries are usually legitimate apps. Investigate SUSPICIOUS and above.");
+    for f in findings.iter().take(100) {
+        println!("\n[{} {}] {}", verdict(f.score), f.score, f.path);
+        for r in &f.reasons {
+            println!("  {}", r);
+        }
+    }
+    write_json_report(args, "persistence", &findings);
+    if findings.iter().any(|f| f.score >= 50) {
+        2
+    } else {
+        0
+    }
+}
+
+fn write_json_report(args: &[String], kind: &str, findings: &[Finding]) {
+    if let Some(report) = opt_value(args, "--json") {
+        let items: Vec<String> = findings.iter().map(|f| f.to_json()).collect();
+        let json = format!(
+            "{{\"tool\":\"defender\",\"kind\":\"{}\",\"findings\":[{}]}}\n",
+            kind,
+            items.join(",")
+        );
+        match fs::write(&report, json) {
+            Ok(_) => println!("\nreport written to {}", report),
+            Err(e) => eprintln!("cannot write report {}: {}", report, e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- processes
+
+fn cmd_processes(args: &[String]) -> i32 {
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut total = 0u64;
+
+    if cfg!(target_os = "linux") {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            eprintln!("cannot read /proc");
+            return 1;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            total += 1;
+            let base = entry.path();
+            let exe = fs::read_link(base.join("exe"))
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let cmdline = fs::read(base.join("cmdline"))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+                .unwrap_or_default();
+            let comm = fs::read_to_string(base.join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut score = 0u32;
+            let mut reasons = Vec::new();
+            if exe.ends_with(" (deleted)") {
+                score += 40;
+                reasons.push("+40 running from a deleted binary (classic hiding trick)".to_string());
+            }
+            if in_risky_location(&exe) {
+                score += 35;
+                reasons.push("+35 process binary lives in temp/download/cache".to_string());
+            }
+            let lower_cmd = cmdline.to_lowercase();
+            for (needle, pts, why) in BAD_STRINGS {
+                if lower_cmd.contains(needle) {
+                    score += pts;
+                    reasons.push(format!("+{} {}", pts, why));
+                }
+            }
+            if score > 0 {
+                findings.push(Finding {
+                    path: format!("pid={} comm={} exe={} cmd={}", name, comm, exe, cmdline.trim()),
+                    score,
+                    size: 0,
+                    sha256: String::new(),
+                    entropy: 0.0,
+                    reasons,
+                });
+            }
+        }
+    } else {
+        // Windows / macOS fallback: parse the OS process listing.
+        let out = if cfg!(target_os = "windows") {
+            run_capture("tasklist", &["/v", "/fo", "csv"])
+        } else {
+            run_capture("ps", &["aux"])
+        };
+        for line in out.lines() {
+            total += 1;
+            let lower = line.to_lowercase();
+            let mut score = 0u32;
+            let mut reasons = Vec::new();
+            if in_risky_location(&lower) {
+                score += 35;
+                reasons.push("+35 process appears to run from temp/download/cache".to_string());
+            }
+            for (needle, pts, why) in BAD_STRINGS {
+                if lower.contains(needle) {
+                    score += pts;
+                    reasons.push(format!("+{} {}", pts, why));
+                }
+            }
+            if score > 0 {
+                findings.push(Finding {
+                    path: line.trim().to_string(),
+                    score,
+                    size: 0,
+                    sha256: String::new(),
+                    entropy: 0.0,
+                    reasons,
+                });
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| b.score.cmp(&a.score));
+    println!("processes inspected: {}", total);
+    println!("suspicious processes: {}", findings.len());
+    for f in &findings {
+        println!("\n[{} {}] {}", verdict(f.score), f.score, f.path);
+        for r in &f.reasons {
+            println!("  {}", r);
+        }
+    }
+    if findings.is_empty() {
+        println!("no process matched the heuristics. Kernel-level spyware will not show up here — that needs OS-level tooling.");
+    }
+    write_json_report(args, "processes", &findings);
+    if findings.iter().any(|f| f.score >= 50) {
+        2
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------- canary
+
+const CANARY_NAMES: &[&str] = &[
+    "!000_defender_canary.docx",
+    "!001_defender_canary.xlsx",
+    "!002_defender_canary.pdf",
+    "AAA_defender_canary.txt",
+    "ZZZ_defender_canary.docx",
+];
+const MANIFEST_NAME: &str = ".defender-canary.manifest";
+
+fn canary_content(name: &str) -> String {
+    format!(
+        "DEFENDER CANARY FILE: {}\n\
+         This is a decoy. If this file changes, something is modifying files it should not touch —\n\
+         exactly what ransomware does. Do not edit or delete it.\n\
+         marker={}\n",
+        name,
+        sha256_hex(name.as_bytes())
+    )
+}
+
+fn cmd_canary(args: &[String]) -> i32 {
+    let (Some(action), Some(dir_arg)) = (args.first(), args.get(1)) else {
+        usage()
+    };
+    let dir = PathBuf::from(dir_arg);
+    match action.as_str() {
+        "init" => {
+            if let Err(e) = fs::create_dir_all(&dir) {
+                eprintln!("cannot create {}: {}", dir.display(), e);
+                return 1;
+            }
+            let mut manifest = String::new();
+            for name in CANARY_NAMES {
+                let content = canary_content(name);
+                let p = dir.join(name);
+                if let Err(e) = fs::write(&p, &content) {
+                    eprintln!("cannot write {}: {}", p.display(), e);
+                    return 1;
+                }
+                manifest.push_str(&format!("{}|{}\n", name, sha256_hex(content.as_bytes())));
+            }
+            if let Err(e) = fs::write(dir.join(MANIFEST_NAME), manifest) {
+                eprintln!("cannot write manifest: {}", e);
+                return 1;
+            }
+            println!(
+                "planted {} canary files in {}. Run `defender canary check {}` regularly, or `defender watch {}`.",
+                CANARY_NAMES.len(),
+                dir.display(),
+                dir.display(),
+                dir.display()
+            );
+            0
+        }
+        "check" => check_canary(&dir, true),
+        _ => usage(),
+    }
+}
+
+/// Returns 0 intact, 2 tampered/missing, 1 no manifest.
+fn check_canary(dir: &Path, verbose: bool) -> i32 {
+    let manifest_path = dir.join(MANIFEST_NAME);
+    let Ok(manifest) = fs::read_to_string(&manifest_path) else {
+        if verbose {
+            eprintln!(
+                "no canary manifest in {} — run `defender canary init {}` first",
+                dir.display(),
+                dir.display()
+            );
+        }
+        return 1;
+    };
+    let mut bad = 0;
+    for line in manifest.lines() {
+        let Some((name, expected)) = line.split_once('|') else { continue };
+        let p = dir.join(name);
+        match hash_file(&p) {
+            Ok((actual, _, _)) if actual == expected => {
+                if verbose {
+                    println!("ok      {}", name);
+                }
+            }
+            Ok(_) => {
+                bad += 1;
+                println!("TAMPERED {} — content changed. Possible ransomware activity.", name);
+            }
+            Err(_) => {
+                bad += 1;
+                println!("MISSING  {} — canary deleted or renamed. Possible ransomware activity.", name);
+            }
+        }
+    }
+    if bad > 0 {
+        println!(
+            "\n{} canary file(s) compromised. Disconnect from the network, do NOT pay anything, and scan from a clean machine.",
+            bad
+        );
+        2
+    } else {
+        if verbose {
+            println!("all canaries intact");
+        }
+        0
+    }
+}
+
+// ---------------------------------------------------------------- watch
+
+fn snapshot(dir: &Path, depth: u32, out: &mut HashMap<PathBuf, (u64, u64)>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name != ".git" && name != "node_modules" && name != "target" {
+                    snapshot(&p, depth + 1, out);
+                }
+            }
+            Ok(t) if t.is_file() => {
+                if let Ok(m) = entry.metadata() {
+                    let modified = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    out.insert(p, (m.len(), modified));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn cmd_watch(args: &[String]) -> i32 {
+    let Some(dir_arg) = args.iter().find(|a| !a.starts_with("--")).cloned() else {
+        usage()
+    };
+    let dir = PathBuf::from(&dir_arg);
+    if !dir.is_dir() {
+        eprintln!("not a directory: {}", dir_arg);
+        return 1;
+    }
+    let seconds: u64 = opt_value(args, "--seconds")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let threshold: usize = opt_value(args, "--threshold")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25);
+
+    let mut prev: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    snapshot(&dir, 0, &mut prev);
+    println!(
+        "watching {} ({} files). Alert if >={} files change within 2s{}",
+        dir.display(),
+        prev.len(),
+        threshold,
+        if seconds > 0 {
+            format!(", for {}s", seconds)
+        } else {
+            ". Ctrl-C to stop.".to_string()
+        }
+    );
+
+    let deadline = if seconds > 0 {
+        Some(now_secs() + seconds)
+    } else {
+        None
+    };
+    let mut alerted = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(2000));
+        if check_canary(&dir, false) == 2 {
+            println!("[ALERT] canary tamper detected in {}", dir.display());
+            alerted = true;
+            break;
+        }
+        let mut cur: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+        snapshot(&dir, 0, &mut cur);
+        let mut changed = 0usize;
+        let mut examples: Vec<String> = Vec::new();
+        for (p, v) in &cur {
+            match prev.get(p) {
+                Some(old) if old != v => {
+                    changed += 1;
+                    if examples.len() < 5 {
+                        examples.push(format!("modified {}", p.display()));
+                    }
+                }
+                None => {
+                    changed += 1;
+                    if examples.len() < 5 {
+                        examples.push(format!("created {}", p.display()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for p in prev.keys() {
+            if !cur.contains_key(p) {
+                changed += 1;
+                if examples.len() < 5 {
+                    examples.push(format!("deleted {}", p.display()));
+                }
+            }
+        }
+        if changed >= threshold {
+            println!(
+                "[ALERT] {} files changed in 2s in {} — mass-encryption pattern. Examples:",
+                changed,
+                dir.display()
+            );
+            for e in &examples {
+                println!("  {}", e);
+            }
+            alerted = true;
+            break;
+        }
+        prev = cur;
+        if let Some(d) = deadline {
+            if now_secs() >= d {
+                break;
+            }
+        }
+    }
+    if alerted {
+        2
+    } else {
+        println!("watch finished, no alert");
+        0
+    }
+}
+
+// ---------------------------------------------------------------- quarantine
+
+fn cmd_quarantine(args: &[String]) -> i32 {
+    let Some(file_arg) = args.iter().find(|a| !a.starts_with("--")).cloned() else {
+        usage()
+    };
+    let src = PathBuf::from(&file_arg);
+    if !src.is_file() {
+        eprintln!("not a file: {}", file_arg);
+        return 1;
+    }
+    let vault = PathBuf::from(
+        opt_value(args, "--vault").unwrap_or_else(|| "quarantine".to_string()),
+    );
+    if let Err(e) = fs::create_dir_all(&vault) {
+        eprintln!("cannot create vault {}: {}", vault.display(), e);
+        return 1;
+    }
+    let (hex, _, _) = match hash_file(&src) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("cannot hash {}: {}", src.display(), e);
+            return 1;
+        }
+    };
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    // Neutralise the extension so nothing double-clicks it back to life.
+    let dest = vault.join(format!("{}_{}.quarantined", &hex[..16], name));
+    let moved = fs::rename(&src, &dest).or_else(|_| {
+        fs::copy(&src, &dest).and_then(|_| fs::remove_file(&src))
+    });
+    if let Err(e) = moved {
+        eprintln!("quarantine failed: {}", e);
+        return 1;
+    }
+    let meta = format!(
+        "{{\"original_path\":\"{}\",\"sha256\":\"{}\",\"quarantined_at\":{},\"stored_as\":\"{}\"}}\n",
+        json_escape(&src.display().to_string()),
+        hex,
+        now_secs(),
+        json_escape(&dest.display().to_string())
+    );
+    let _ = fs::write(vault.join(format!("{}_{}.json", &hex[..16], name)), meta);
+    println!("quarantined {} -> {}", src.display(), dest.display());
+    println!("sha256={}", hex);
+    println!("It is moved, not deleted. Restore by renaming it back only if you are sure it is safe.");
+    0
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // 1,000,000 x 'a' — exercises multi-block + padding edge cases.
+        let big = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&big),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn entropy_bounds() {
+        let mut counts = [0u64; 256];
+        counts[b'a' as usize] = 1000;
+        assert!(entropy(&counts) < 0.01);
+        let mut uniform = [0u64; 256];
+        for c in uniform.iter_mut() {
+            *c = 100;
+        }
+        assert!((entropy(&uniform) - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn double_extension_scores_high() {
+        let dir = env::temp_dir().join(format!("defender-test-{}", now_secs()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("invoice.pdf.exe");
+        fs::write(&p, b"MZ fake").unwrap();
+        let f = score_file(&p, 7, 64 * 1024 * 1024, &HashSet::new());
+        assert!(f.score >= 50, "score was {}", f.score);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_text_scores_zero() {
+        let dir = env::temp_dir().join(format!("defender-test-clean-{}", now_secs()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("notes.txt");
+        fs::write(&p, b"buy milk, call mom, ship the thing").unwrap();
+        let f = score_file(&p, 35, 64 * 1024 * 1024, &HashSet::new());
+        assert_eq!(f.score, 0, "reasons: {:?}", f.reasons);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

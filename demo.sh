@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Creates harmless fake "suspicious" files in a temp dir and runs defender
+# against them. No real malware, nothing executable.
+set -u
+BIN="${1:-./target/release/defender}"
+DIR="$(mktemp -d)"
+echo "demo dir: $DIR"
+
+printf 'MZ this is not a real program' > "$DIR/invoice.pdf.exe"
+printf 'pretend encrypted content'    > "$DIR/family-photo.jpg.locked"
+printf 'call us maybe'                 > "$DIR/HOW_TO_DECRYPT.txt"
+printf 'buy milk, ship the thing'      > "$DIR/notes.txt"
+
+echo "=== scan (expect HIGH findings, exit 2) ==="
+"$BIN" scan "$DIR" --json "$DIR/report.json"
+echo "scan exit code: $?"
+
+echo
+echo "=== canary (expect intact, then TAMPERED after we touch one) ==="
+"$BIN" canary init "$DIR/docs"
+"$BIN" canary check "$DIR/docs"
+echo "tamper" >> "$DIR/docs/AAA_defender_canary.txt"
+"$BIN" canary check "$DIR/docs"
+echo "canary exit code: $?"
+
+echo
+echo "=== quarantine the fake exe ==="
+"$BIN" quarantine "$DIR/invoice.pdf.exe" --vault "$DIR/vault"
+ls -la "$DIR/vault"
+
+echo
+echo "demo files left in $DIR for inspection"

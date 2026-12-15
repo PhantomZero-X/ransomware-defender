@@ -1,0 +1,14 @@
+[package]
+name = "ransomware-defender"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform ransomware and spyware defender MVP: file heuristics, persistence audit, process audit, canary files, and mass-change watch. No external crates."
+license = "MIT"
+
+[[bin]]
+name = "defender"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+strip = true
